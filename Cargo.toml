@@ -1,0 +1,47 @@
+[package]
+name = "opencut"
+version = "1.0.0"
+edition = "2024"
+description = "OpenCut Classic — Standalone native Rust desktop video editor"
+license = "MIT"
+
+[[bin]]
+name = "opencut"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = true }
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+gif = "0.13"
+ab_glyph = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+rfd = "0.15"
+symphonia = { version = "0.5", features = ["mp3", "pcm", "wav", "ogg", "vorbis", "flac", "aac", "isomp4"] }
+rayon = "1.10"
+crossbeam-channel = "0.5"
+thiserror = "2.0"
+chrono = { version = "0.4", features = ["serde"] }
+hound = "3.5"
+
+[target.'cfg(windows)'.dependencies]
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+    "Win32_Graphics_Gdi",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
