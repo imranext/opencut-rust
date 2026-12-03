@@ -744,6 +744,92 @@ pub enum ElementKind {
     EffectLayer(Effect),
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransitionType {
+    CrossDissolve,
+    DipToBlack,
+    DipToWhite,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    ZoomIn,
+    ZoomOut,
+    CircleIris,
+    Spin,
+    BlurDissolve,
+}
+
+impl TransitionType {
+    pub const ALL: &'static [Self] = &[
+        Self::CrossDissolve,
+        Self::DipToBlack,
+        Self::DipToWhite,
+        Self::WipeLeft,
+        Self::WipeRight,
+        Self::WipeUp,
+        Self::WipeDown,
+        Self::SlideLeft,
+        Self::SlideRight,
+        Self::SlideUp,
+        Self::SlideDown,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::CircleIris,
+        Self::Spin,
+        Self::BlurDissolve,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CrossDissolve => "Cross Dissolve",
+            Self::DipToBlack => "Dip to Black",
+            Self::DipToWhite => "Dip to White",
+            Self::WipeLeft => "Wipe Left",
+            Self::WipeRight => "Wipe Right",
+            Self::WipeUp => "Wipe Up",
+            Self::WipeDown => "Wipe Down",
+            Self::SlideLeft => "Slide Left",
+            Self::SlideRight => "Slide Right",
+            Self::SlideUp => "Slide Up",
+            Self::SlideDown => "Slide Down",
+            Self::ZoomIn => "Zoom In",
+            Self::ZoomOut => "Zoom Out",
+            Self::CircleIris => "Circle Iris",
+            Self::Spin => "Spin",
+            Self::BlurDissolve => "Blur Dissolve",
+        }
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            Self::CrossDissolve | Self::DipToBlack | Self::DipToWhite | Self::BlurDissolve => "Dissolve",
+            Self::WipeLeft | Self::WipeRight | Self::WipeUp | Self::WipeDown | Self::CircleIris => "Wipe & Iris",
+            Self::SlideLeft | Self::SlideRight | Self::SlideUp | Self::SlideDown => "Slide",
+            Self::ZoomIn | Self::ZoomOut | Self::Spin => "Zoom & Spin",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct ClipTransition {
+    pub kind: TransitionType,
+    pub duration_sec: f64,
+}
+
+impl ClipTransition {
+    pub fn new(kind: TransitionType, duration_sec: f64) -> Self {
+        Self {
+            kind,
+            duration_sec: duration_sec.clamp(0.05, 5.0),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TimelineElement {
     pub id: String,
@@ -760,6 +846,10 @@ pub struct TimelineElement {
     pub effects: Vec<Effect>,
     pub masks: Vec<Mask>,
     pub animations: ElementAnimations,
+    #[serde(default)]
+    pub transition_in: Option<ClipTransition>,
+    #[serde(default)]
+    pub transition_out: Option<ClipTransition>,
     pub kind: ElementKind,
 }
 
@@ -926,6 +1016,8 @@ impl TimelineElement {
             effects: Vec::new(),
             masks: Vec::new(),
             animations: ElementAnimations::default(),
+            transition_in: None,
+            transition_out: None,
             kind,
         }
     }

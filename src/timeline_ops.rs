@@ -216,6 +216,7 @@ pub fn split_at_playhead(
             right.start_time = playhead;
             right.duration = right_dur;
             right.trim_start = el.trim_start + src_advance;
+            right.transition_in = None;
             // Shift right keyframes backward by split_local_sec
             for kfs in right.animations.channels.values_mut() {
                 kfs.retain_mut(|kf| {
@@ -231,6 +232,7 @@ pub fn split_at_playhead(
             // Trim left element
             el.duration = left_dur;
             el.trim_end = el.trim_end + src_right;
+            el.transition_out = None;
             for kfs in el.animations.channels.values_mut() {
                 kfs.retain(|kf| kf.local_time_sec <= split_local_sec + 0.001);
             }

@@ -734,6 +734,67 @@ fn draw_and_interact_timeline_canvas(
                 }
             }
 
+            // Visual Transition wedges & cross-clip seam badges!
+            if let Some(tin) = el.transition_in {
+                let eff_dur = tin.duration_sec.min(el.duration.to_seconds() * 0.5).max(0.05);
+                let tw = (eff_dur as f32 * pps).clamp(10.0, clip_rect.width() * 0.5);
+                let wedge_col = Color32::from_rgba_unmultiplied(56, 189, 248, 125);
+                let pts = vec![
+                    clip_rect.min,
+                    pos2(clip_rect.min.x + tw, clip_rect.min.y),
+                    pos2(clip_rect.min.x, clip_rect.max.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    wedge_col,
+                    Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)),
+                ));
+
+                // Check if this is an active Cross-Clip (A -> B) seam transition
+                let tol = MediaTime::from_seconds(0.08).0;
+                let has_prev = track.elements.iter().any(|o| {
+                    o.id != el.id
+                        && !o.hidden
+                        && o.is_visual()
+                        && (el.start_time.0 - o.end_time().0).abs() <= tol
+                });
+                if has_prev {
+                    let pill = Rect::from_center_size(
+                        pos2(clip_rect.min.x, clip_rect.center().y),
+                        vec2(20.0, 16.0),
+                    );
+                    painter.rect_filled(pill, CornerRadius::same(4), Color32::from_rgb(14, 165, 233));
+                    painter.rect_stroke(
+                        pill,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.text(
+                        pill.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "⇄",
+                        FontId::proportional(10.5),
+                        Color32::WHITE,
+                    );
+                }
+            }
+            if let Some(tout) = el.transition_out {
+                let eff_dur = tout.duration_sec.min(el.duration.to_seconds() * 0.5).max(0.05);
+                let tw = (eff_dur as f32 * pps).clamp(10.0, clip_rect.width() * 0.5);
+                let wedge_col = Color32::from_rgba_unmultiplied(245, 158, 11, 125);
+                let pts = vec![
+                    pos2(clip_rect.max.x - tw, clip_rect.min.y),
+                    pos2(clip_rect.max.x, clip_rect.min.y),
+                    clip_rect.max,
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    wedge_col,
+                    Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)),
+                ));
+            }
+
             // Clip label
             let clip_p = painter.with_clip_rect(clip_rect.shrink(3.0));
             let prefix = if el.hidden { "[Hidden] " } else if el.is_muted() { "[Muted] " } else { "" };
@@ -1384,6 +1445,32 @@ fn show_clip_context_menu(app: &mut OpenCutApp, ui: &mut Ui, element_id: &str, _
                 app.replace_element_media(element_id);
                 ui.close_menu();
             }
+        }
+    }
+
+    // 8b. Transitions quick actions
+    if el.is_visual() {
+        if el.transition_in.is_none() && menu_row_with_shortcut(ui, "Add Cross Dissolve (In)", "", false) {
+            app.push_undo();
+            let dur = app.transition_duration_sec.clamp(0.1, 3.0);
+            if let Some(target) = app.project.active_scene_mut().find_element_mut(element_id) {
+                target.transition_in = Some(ClipTransition::new(TransitionType::CrossDissolve, dur));
+                app.preview_dirty = true;
+                app.toast(format!("Added Cross Dissolve ({dur:.2}s)"));
+            }
+            ui.close_menu();
+        }
+        if (el.transition_in.is_some() || el.transition_out.is_some())
+            && menu_row_with_shortcut(ui, "Remove transitions", "", false)
+        {
+            app.push_undo();
+            if let Some(target) = app.project.active_scene_mut().find_element_mut(element_id) {
+                target.transition_in = None;
+                target.transition_out = None;
+                app.preview_dirty = true;
+                app.toast("Removed clip transitions");
+            }
+            ui.close_menu();
         }
     }
 

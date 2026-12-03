@@ -574,40 +574,161 @@ fn show_effects_tab(app: &mut OpenCutApp, ui: &mut Ui, pal: Palette) {
 }
 
 fn show_transitions_tab(app: &mut OpenCutApp, ui: &mut Ui, pal: Palette) {
-    ui.label(RichText::new("Transitions & Motion Presets").strong());
+    use crate::ui::state::TransitionApplyMode;
+
+    ui.label(RichText::new("Transitions").strong());
     ui.label(
-        RichText::new("Select a visual clip and click a transition to animate it with keyframes")
+        RichText::new("Apply real visual transitions to clip Intro, Outro, or seamlessly across adjacent clips (A -> B)")
             .small()
             .color(pal.text_muted),
     );
     ui.add_space(6.0);
 
+    // Target Mode selector pills
     ui.horizontal(|ui| {
-        ui.label("Duration (s):");
-        ui.add(egui::Slider::new(&mut app.transition_duration_sec, 0.1..=2.5).fixed_decimals(2));
-    });
-    ui.add_space(4.0);
-
-    let sel_id = app.single_selected_id();
-    for &preset in TransitionPreset::ALL {
-        let clicked = ui
-            .add_enabled(
-                sel_id.is_some(),
-                egui::Button::new(preset.label()).min_size(vec2(ui.available_width(), 30.0)),
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for mode in [
+            TransitionApplyMode::Intro,
+            TransitionApplyMode::Outro,
+            TransitionApplyMode::Both,
+            TransitionApplyMode::BetweenClips,
+        ] {
+            let active = app.transition_apply_mode == mode;
+            let btn = egui::Button::new(
+                RichText::new(mode.label())
+                    .size(11.5)
+                    .color(if active { Color32::WHITE } else { pal.text_primary }),
             )
-            .clicked();
-        if clicked {
-            if let Some(ref id) = sel_id {
-                app.push_undo();
-                let dur = app.transition_duration_sec;
-                if let Some(el) = app.project.active_scene_mut().find_element_mut(id) {
-                    apply_transition_preset(el, preset, dur);
-                    app.preview_dirty = true;
-                    app.toast(format!("Applied {} transition", preset.label()));
-                }
+            .fill(if active { pal.accent_blue } else { pal.bg_card })
+            .stroke(Stroke::new(1.0_f32, if active { pal.accent_blue } else { pal.border }))
+            .corner_radius(CornerRadius::same(5));
+            if ui.add(btn).on_hover_text(mode.tooltip()).clicked() {
+                app.transition_apply_mode = mode;
             }
         }
+    });
+
+    ui.add_space(5.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Duration:").small());
+        ui.add(
+            egui::Slider::new(&mut app.transition_duration_sec, 0.1..=3.0)
+                .fixed_decimals(2)
+                .suffix("s"),
+        );
+        if ui
+            .small_button("Clear")
+            .on_hover_text("Remove transitions from selected clip(s)")
+            .clicked()
+        {
+            app.clear_selected_transitions();
+        }
+    });
+
+    // Determine currently active transition on selected clip for card highlight
+    let (sel_in, sel_out) = app
+        .single_selected_id()
+        .and_then(|id| app.project.active_scene().find_element(&id))
+        .map(|(_, el)| (el.transition_in.map(|t| t.kind), el.transition_out.map(|t| t.kind)))
+        .unwrap_or((None, None));
+
+    ui.add_space(6.0);
+
+    let categories = ["Dissolve", "Wipe & Iris", "Slide", "Zoom & Spin"];
+    for cat in categories {
+        ui.label(RichText::new(cat).small().strong().color(pal.text_muted));
+        ui.add_space(2.0);
+        let items: Vec<TransitionType> = TransitionType::ALL
+            .iter()
+            .copied()
+            .filter(|t| t.category() == cat)
+            .collect();
+
+        let avail_w = ui.available_width().max(180.0);
+        let card_w = ((avail_w - 6.0) * 0.5).floor();
+
+        for row in items.chunks(2) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for &kind in row {
+                    let is_active = match app.transition_apply_mode {
+                        TransitionApplyMode::Intro | TransitionApplyMode::BetweenClips => {
+                            sel_in == Some(kind)
+                        }
+                        TransitionApplyMode::Outro => sel_out == Some(kind),
+                        TransitionApplyMode::Both => sel_in == Some(kind) && sel_out == Some(kind),
+                    };
+                    let badge = match kind {
+                        TransitionType::CrossDissolve => "◐",
+                        TransitionType::DipToBlack => "■",
+                        TransitionType::DipToWhite => "□",
+                        TransitionType::BlurDissolve => "◎",
+                        TransitionType::WipeLeft => "◧",
+                        TransitionType::WipeRight => "◨",
+                        TransitionType::WipeUp => "⬒",
+                        TransitionType::WipeDown => "⬓",
+                        TransitionType::CircleIris => "◉",
+                        TransitionType::SlideLeft => "←",
+                        TransitionType::SlideRight => "→",
+                        TransitionType::SlideUp => "↑",
+                        TransitionType::SlideDown => "↓",
+                        TransitionType::ZoomIn => "⊕",
+                        TransitionType::ZoomOut => "⊖",
+                        TransitionType::Spin => "↻",
+                    };
+                    let fill = if is_active {
+                        pal.accent_blue.gamma_multiply(0.28)
+                    } else {
+                        pal.bg_card
+                    };
+                    let border = if is_active { pal.accent_blue } else { pal.border };
+
+                    let btn = egui::Button::new(
+                        RichText::new(format!("{badge}  {}", kind.label()))
+                            .size(11.5)
+                            .color(if is_active { Color32::WHITE } else { pal.text_primary }),
+                    )
+                    .min_size(vec2(card_w, 30.0))
+                    .fill(fill)
+                    .stroke(Stroke::new(if is_active { 1.5_f32 } else { 1.0_f32 }, border))
+                    .corner_radius(CornerRadius::same(6));
+
+                    if ui.add(btn).clicked() {
+                        app.apply_clip_transition(kind);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(3.0);
     }
+
+    ui.separator();
+    egui::CollapsingHeader::new(RichText::new("Motion Keyframe Presets").small().strong())
+        .default_open(false)
+        .show(ui, |ui| {
+            let sel_id = app.single_selected_id();
+            for &preset in TransitionPreset::ALL {
+                let clicked = ui
+                    .add_enabled(
+                        sel_id.is_some(),
+                        egui::Button::new(preset.label())
+                            .min_size(vec2(ui.available_width(), 26.0)),
+                    )
+                    .clicked();
+                if clicked {
+                    if let Some(ref id) = sel_id {
+                        app.push_undo();
+                        let dur = app.transition_duration_sec;
+                        if let Some(el) = app.project.active_scene_mut().find_element_mut(id) {
+                            apply_transition_preset(el, preset, dur);
+                            app.preview_dirty = true;
+                            app.toast(format!("Applied {} keyframes", preset.label()));
+                        }
+                    }
+                }
+            }
+        });
 }
 
 fn show_captions_tab(app: &mut OpenCutApp, ui: &mut Ui, pal: Palette) {

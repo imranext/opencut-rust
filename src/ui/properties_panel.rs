@@ -248,6 +248,107 @@ fn show_basic_tab(
                     }
                 });
         });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Transitions").strong());
+            if el.transition_in.is_some() || el.transition_out.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Clear").clicked() {
+                        *push_undo = true;
+                        el.transition_in = None;
+                        el.transition_out = None;
+                        changed = true;
+                    }
+                });
+            }
+        });
+
+        // Intro (In) Transition
+        ui.horizontal(|ui| {
+            ui.label("Intro:");
+            let in_label = el
+                .transition_in
+                .map(|t| t.kind.label())
+                .unwrap_or("None");
+            egui::ComboBox::from_id_salt("transition-in")
+                .selected_text(in_label)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(el.transition_in.is_none(), "None").clicked() {
+                        *push_undo = true;
+                        el.transition_in = None;
+                        changed = true;
+                    }
+                    for &kind in TransitionType::ALL {
+                        let active = el.transition_in.is_some_and(|t| t.kind == kind);
+                        if ui.selectable_label(active, kind.label()).clicked() {
+                            *push_undo = true;
+                            let dur = el.transition_in.map(|t| t.duration_sec).unwrap_or(0.6);
+                            el.transition_in = Some(ClipTransition::new(kind, dur));
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        if let Some(ref mut tin) = el.transition_in {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("Duration:").small().color(pal.text_muted));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut tin.duration_sec, 0.1..=3.0)
+                            .fixed_decimals(2)
+                            .suffix("s"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+
+        // Outro (Out) Transition
+        ui.horizontal(|ui| {
+            ui.label("Outro:");
+            let out_label = el
+                .transition_out
+                .map(|t| t.kind.label())
+                .unwrap_or("None");
+            egui::ComboBox::from_id_salt("transition-out")
+                .selected_text(out_label)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(el.transition_out.is_none(), "None").clicked() {
+                        *push_undo = true;
+                        el.transition_out = None;
+                        changed = true;
+                    }
+                    for &kind in TransitionType::ALL {
+                        let active = el.transition_out.is_some_and(|t| t.kind == kind);
+                        if ui.selectable_label(active, kind.label()).clicked() {
+                            *push_undo = true;
+                            let dur = el.transition_out.map(|t| t.duration_sec).unwrap_or(0.6);
+                            el.transition_out = Some(ClipTransition::new(kind, dur));
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        if let Some(ref mut tout) = el.transition_out {
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("Duration:").small().color(pal.text_muted));
+                if ui
+                    .add(
+                        egui::Slider::new(&mut tout.duration_sec, 0.1..=3.0)
+                            .fixed_decimals(2)
+                            .suffix("s"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
     }
 
     ui.separator();

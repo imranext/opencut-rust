@@ -65,6 +65,34 @@ impl MediaSortKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionApplyMode {
+    Intro,
+    Outro,
+    Both,
+    BetweenClips,
+}
+
+impl TransitionApplyMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Intro => "In",
+            Self::Outro => "Out",
+            Self::Both => "Both",
+            Self::BetweenClips => "Cut A->B",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Intro => "Apply transition to the start (Intro) of selected clip(s)",
+            Self::Outro => "Apply transition to the end (Outro) of selected clip(s)",
+            Self::Both => "Apply transition to both Intro and Outro of selected clip(s)",
+            Self::BetweenClips => "Apply cross-clip transition across two adjacent clips on the same track",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PropertiesTab {
     Basic,
     Effects,
@@ -190,6 +218,7 @@ pub struct OpenCutApp {
     pub media_sort_asc: bool,
     pub highlight_media_id: Option<(String, Instant)>,
     pub transition_duration_sec: f64,
+    pub transition_apply_mode: TransitionApplyMode,
     pub selected_anim_prop: AnimProperty,
 
     // Timeline State
@@ -287,6 +316,7 @@ impl OpenCutApp {
             media_sort_asc: true,
             highlight_media_id: None,
             transition_duration_sec: 0.6,
+            transition_apply_mode: TransitionApplyMode::Intro,
             selected_anim_prop: AnimProperty::Opacity,
             pixels_per_second: 80.0,
             snapping_enabled: true,
@@ -1043,6 +1073,174 @@ impl OpenCutApp {
             self.marquee_select = None;
             self.preview_drag = None;
             self.editing_bookmark_idx = None;
+        }
+    }
+
+    pub fn apply_clip_transition(&mut self, kind: TransitionType) {
+        let dur = self.transition_duration_sec.clamp(0.1, 3.0);
+        let tr = ClipTransition::new(kind, dur);
+
+        if self.transition_apply_mode == TransitionApplyMode::BetweenClips {
+            let tol = MediaTime::from_seconds(0.08).0;
+            let mut target_id: Option<(String, MediaTime)> = None;
+
+            // 1) Prefer an adjacent seam touching a selected clip
+            {
+                let scene = self.project.active_scene();
+                'outer: for track in &scene.tracks {
+                    for el in &track.elements {
+                        if !el.is_visual() || !self.selected_ids.contains(&el.id) {
+                            continue;
+                        }
+                        let has_prev = track.elements.iter().any(|o| {
+                            o.id != el.id && o.is_visual() && (el.start_time.0 - o.end_time().0).abs() <= tol
+                        });
+                        if has_prev {
+                            target_id = Some((el.id.clone(), el.start_time));
+                            break 'outer;
+                        }
+                        if let Some(next_el) = track.elements.iter().find(|o| {
+                            o.id != el.id && o.is_visual() && (o.start_time.0 - el.end_time().0).abs() <= tol
+                        }) {
+                            target_id = Some((next_el.id.clone(), next_el.start_time));
+                            break 'outer;
+                        }
+                    }
+                }
+
+                // 2) Fallback: closest cut seam to the playhead on any track
+                if target_id.is_none() {
+                    let mut best: Option<(i64, String, MediaTime)> = None;
+                    for track in &scene.tracks {
+                        for el in &track.elements {
+                            if !el.is_visual() {
+                                continue;
+                            }
+                            let has_prev = track.elements.iter().any(|o| {
+                                o.id != el.id && o.is_visual() && (el.start_time.0 - o.end_time().0).abs() <= tol
+                            });
+                            if has_prev {
+                                let dist = (el.start_time.0 - self.playhead.0).abs();
+                                if best.as_ref().is_none_or(|b| dist < b.0) {
+                                    best = Some((dist, el.id.clone(), el.start_time));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, id, seam_t)) = best {
+                        target_id = Some((id, seam_t));
+                    }
+                }
+            }
+
+            if let Some((id, seam_t)) = target_id {
+                self.push_undo();
+                if let Some(el) = self.project.active_scene_mut().find_element_mut(&id) {
+                    el.transition_in = Some(tr);
+                }
+                self.selected_ids.clear();
+                self.selected_ids.insert(id);
+                // Jump playhead to transition midpoint if far away so user previews it immediately
+                if (self.playhead.0 - seam_t.0).abs() > MediaTime::from_seconds(dur).0 {
+                    self.seek_to(seam_t + MediaTime::from_seconds(dur * 0.45));
+                }
+                self.preview_dirty = true;
+                self.toast(format!("Applied {} cross-clip transition ({:.2}s)", kind.label(), dur));
+            } else {
+                self.toast("Place two clips back-to-back on the same track (or pick In/Out)");
+            }
+            return;
+        }
+
+        // Collect selected visual clip IDs, or fallback to topmost visual clip under playhead
+        let mut target_ids: Vec<String> = self
+            .project
+            .active_scene()
+            .tracks
+            .iter()
+            .flat_map(|t| t.elements.iter())
+            .filter(|e| e.is_visual() && self.selected_ids.contains(&e.id))
+            .map(|e| e.id.clone())
+            .collect();
+
+        if target_ids.is_empty() {
+            if let Some(id) = self
+                .project
+                .active_scene()
+                .tracks
+                .iter()
+                .filter(|t| !t.hidden)
+                .flat_map(|t| t.elements.iter())
+                .find(|e| !e.hidden && e.is_visual() && e.contains_time(self.playhead))
+                .map(|e| e.id.clone())
+            {
+                self.selected_ids.insert(id.clone());
+                target_ids.push(id);
+            }
+        }
+
+        if target_ids.is_empty() {
+            self.toast("Select a visual clip (or move playhead over one) first");
+            return;
+        }
+
+        self.push_undo();
+        let mode = self.transition_apply_mode;
+        for id in &target_ids {
+            if let Some(el) = self.project.active_scene_mut().find_element_mut(id) {
+                match mode {
+                    TransitionApplyMode::Intro => el.transition_in = Some(tr),
+                    TransitionApplyMode::Outro => el.transition_out = Some(tr),
+                    TransitionApplyMode::Both => {
+                        el.transition_in = Some(tr);
+                        el.transition_out = Some(tr);
+                    }
+                    TransitionApplyMode::BetweenClips => {}
+                }
+            }
+        }
+        self.preview_dirty = true;
+        self.toast(format!(
+            "Applied {} ({:.2}s) — {}",
+            kind.label(),
+            dur,
+            mode.label()
+        ));
+    }
+
+    pub fn clear_selected_transitions(&mut self) {
+        let mut target_ids: Vec<String> = self.selected_ids.iter().cloned().collect();
+        if target_ids.is_empty() {
+            if let Some(id) = self
+                .project
+                .active_scene()
+                .tracks
+                .iter()
+                .filter(|t| !t.hidden)
+                .flat_map(|t| t.elements.iter())
+                .find(|e| !e.hidden && e.is_visual() && e.contains_time(self.playhead))
+                .map(|e| e.id.clone())
+            {
+                target_ids.push(id);
+            }
+        }
+        if target_ids.is_empty() {
+            return;
+        }
+        let mut removed = false;
+        self.push_undo();
+        for id in &target_ids {
+            if let Some(el) = self.project.active_scene_mut().find_element_mut(id) {
+                if el.transition_in.is_some() || el.transition_out.is_some() {
+                    el.transition_in = None;
+                    el.transition_out = None;
+                    removed = true;
+                }
+            }
+        }
+        if removed {
+            self.preview_dirty = true;
+            self.toast("Removed transitions");
         }
     }
 }

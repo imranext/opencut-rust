@@ -3,15 +3,23 @@ pub mod effects;
 pub mod masks;
 pub mod shapes;
 pub mod text;
+pub mod transitions;
 
 use crate::compositor::blend::blend_pixel;
 use crate::compositor::effects::{apply_effect, apply_effects, gaussian_blur_rgba};
 use crate::compositor::masks::evaluate_masks;
 use crate::compositor::shapes::{render_graphic_layer, render_sticker_layer};
 use crate::compositor::text::{FontBank, render_text_layer};
+use crate::compositor::transitions::{
+    ActiveTransition, apply_transition_pixel_pass, apply_transition_transform,
+    evaluate_element_transition,
+};
 use crate::media::MediaStore;
 use crate::media::video_mf::RgbaFrame;
-use crate::model::{Background, BlendMode, ElementKind, ProjectSettings, Scene, TimelineElement};
+use crate::model::{
+    Background, BlendMode, ElementKind, ProjectSettings, Scene, TimelineElement, Track,
+    TransitionType,
+};
 use crate::time::MediaTime;
 use rayon::prelude::*;
 use std::collections::hash_map::DefaultHasher;
@@ -124,59 +132,294 @@ pub fn render_scene_frame(
                 continue;
             }
 
-            let opacity = el.evaluated_opacity(time);
-            if opacity <= 1e-4 {
-                continue;
+            let local_sec = (time - el.start_time).to_seconds().max(0.0);
+            let dur_sec = el.duration.to_seconds();
+            let active_tr =
+                evaluate_element_transition(local_sec, dur_sec, el.transition_in, el.transition_out);
+
+            // Cross-clip transition (A -> B): if we are inside an Intro transition and another
+            // visible visual clip sits immediately before this clip on the same track, blend A -> B!
+            if let Some(tr_state) = active_tr {
+                if !tr_state.is_outro {
+                    if let Some(prev_el) = find_adjacent_prev_element(track, el) {
+                        let prev_time =
+                            MediaTime((prev_el.end_time().0 - 1).max(prev_el.start_time.0));
+                        let p = tr_state.progress;
+
+                        match tr_state.kind {
+                            TransitionType::DipToBlack | TransitionType::DipToWhite => {
+                                if p < 0.5 {
+                                    let prev_tr = ActiveTransition {
+                                        kind: tr_state.kind,
+                                        progress: (1.0 - p * 2.0).clamp(0.0, 1.0),
+                                        is_outro: true,
+                                    };
+                                    render_visual_element(
+                                        &mut canvas,
+                                        prev_el,
+                                        prev_time,
+                                        settings,
+                                        media,
+                                        fonts,
+                                        out_w,
+                                        out_h,
+                                        cw,
+                                        ch,
+                                        res_scale,
+                                        Some(prev_tr),
+                                        false,
+                                    );
+                                } else {
+                                    let next_tr = ActiveTransition {
+                                        kind: tr_state.kind,
+                                        progress: ((p - 0.5) * 2.0).clamp(0.0, 1.0),
+                                        is_outro: false,
+                                    };
+                                    render_visual_element(
+                                        &mut canvas,
+                                        el,
+                                        time,
+                                        settings,
+                                        media,
+                                        fonts,
+                                        out_w,
+                                        out_h,
+                                        cw,
+                                        ch,
+                                        res_scale,
+                                        Some(next_tr),
+                                        false,
+                                    );
+                                }
+                                continue;
+                            }
+                            TransitionType::SlideLeft
+                            | TransitionType::SlideRight
+                            | TransitionType::SlideUp
+                            | TransitionType::SlideDown => {
+                                let prev_tr = ActiveTransition {
+                                    kind: tr_state.kind,
+                                    progress: (1.0 - p).clamp(0.0, 1.0),
+                                    is_outro: true,
+                                };
+                                render_visual_element(
+                                    &mut canvas,
+                                    prev_el,
+                                    prev_time,
+                                    settings,
+                                    media,
+                                    fonts,
+                                    out_w,
+                                    out_h,
+                                    cw,
+                                    ch,
+                                    res_scale,
+                                    Some(prev_tr),
+                                    false,
+                                );
+                                render_visual_element(
+                                    &mut canvas,
+                                    el,
+                                    time,
+                                    settings,
+                                    media,
+                                    fonts,
+                                    out_w,
+                                    out_h,
+                                    cw,
+                                    ch,
+                                    res_scale,
+                                    Some(tr_state),
+                                    false,
+                                );
+                                continue;
+                            }
+                            TransitionType::BlurDissolve => {
+                                let prev_tr = ActiveTransition {
+                                    kind: TransitionType::BlurDissolve,
+                                    progress: (1.0 - p).clamp(0.0, 1.0),
+                                    is_outro: true,
+                                };
+                                // Keep outgoing clip opaque while blurring, then dissolve incoming clip on top
+                                render_visual_element(
+                                    &mut canvas,
+                                    prev_el,
+                                    prev_time,
+                                    settings,
+                                    media,
+                                    fonts,
+                                    out_w,
+                                    out_h,
+                                    cw,
+                                    ch,
+                                    res_scale,
+                                    Some(prev_tr),
+                                    true,
+                                );
+                                render_visual_element(
+                                    &mut canvas,
+                                    el,
+                                    time,
+                                    settings,
+                                    media,
+                                    fonts,
+                                    out_w,
+                                    out_h,
+                                    cw,
+                                    ch,
+                                    res_scale,
+                                    Some(tr_state),
+                                    false,
+                                );
+                                continue;
+                            }
+                            _ => {
+                                // CrossDissolve, Wipe*, CircleIris, Zoom*, Spin:
+                                // Render outgoing clip underneath, then transition incoming clip on top!
+                                render_visual_element(
+                                    &mut canvas,
+                                    prev_el,
+                                    prev_time,
+                                    settings,
+                                    media,
+                                    fonts,
+                                    out_w,
+                                    out_h,
+                                    cw,
+                                    ch,
+                                    res_scale,
+                                    None,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
             }
 
-            let Some((src_arc, is_opaque)) = acquire_element_source(el, media, fonts, time, settings, res_scale) else {
-                continue;
-            };
-
-            // Only clone the source buffer if there are enabled per-element effects!
-            let has_enabled_effects = el.effects.iter().any(|e| e.enabled);
-            let owned_frame: Option<RgbaFrame> = if has_enabled_effects {
-                let mut cloned = (*src_arc).clone();
-                let eff_scale = cloned.width as f32 / cw.max(1.0);
-                apply_effects(&mut cloned, &el.effects, eff_scale.max(0.25));
-                Some(cloned)
-            } else {
-                None
-            };
-            let src_frame: &RgbaFrame = owned_frame.as_ref().unwrap_or(&src_arc);
-
-            let tr = el.evaluated_transform(time);
-            let (fit_w, fit_h) = match &el.kind {
-                ElementKind::Video { .. } | ElementKind::Image { .. } => {
-                    fit_within(src_frame.width as f32, src_frame.height as f32, out_w as f32, out_h as f32)
-                }
-                _ => (src_frame.width as f32, src_frame.height as f32),
-            };
-
-            let dst_w = (fit_w * tr.scale_x).max(1.0);
-            let dst_h = (fit_h * tr.scale_y).max(1.0);
-            let center_x = out_w as f32 * 0.5 + tr.x * res_scale;
-            let center_y = out_h as f32 * 0.5 + tr.y * (out_h as f32 / ch);
-
-            composite_transformed(
+            render_visual_element(
                 &mut canvas,
-                src_frame,
-                is_opaque,
-                center_x,
-                center_y,
-                dst_w,
-                dst_h,
-                tr.rotation.to_radians(),
-                tr.flip_x,
-                tr.flip_y,
-                opacity,
-                el.blend_mode,
-                &el.masks,
+                el,
+                time,
+                settings,
+                media,
+                fonts,
+                out_w,
+                out_h,
+                cw,
+                ch,
+                res_scale,
+                active_tr,
+                false,
             );
         }
     }
 
     canvas
+}
+
+fn find_adjacent_prev_element<'a>(
+    track: &'a Track,
+    el: &TimelineElement,
+) -> Option<&'a TimelineElement> {
+    let tolerance = MediaTime::from_seconds(0.08);
+    track.elements.iter().find(|other| {
+        other.id != el.id
+            && !other.hidden
+            && other.is_visual()
+            && (el.start_time.0 - other.end_time().0).abs() <= tolerance.0
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_visual_element(
+    canvas: &mut RgbaFrame,
+    el: &TimelineElement,
+    time: MediaTime,
+    settings: &ProjectSettings,
+    media: &mut MediaStore,
+    fonts: &FontBank,
+    out_w: u32,
+    out_h: u32,
+    cw: f32,
+    ch: f32,
+    res_scale: f32,
+    active_tr: Option<ActiveTransition>,
+    preserve_opacity_on_transition: bool,
+) {
+    let base_opacity = el.evaluated_opacity(time);
+    let base_tr = el.evaluated_transform(time);
+    let (tr, opacity, needs_pixel_pass) = if let Some(active) = active_tr {
+        let (adj_tr, adj_op, pix) = apply_transition_transform(base_tr, base_opacity, cw, ch, active);
+        let final_op = if preserve_opacity_on_transition {
+            base_opacity
+        } else {
+            adj_op
+        };
+        (adj_tr, final_op, pix)
+    } else {
+        (base_tr, base_opacity, false)
+    };
+
+    if opacity <= 1e-4 {
+        return;
+    }
+
+    let Some((src_arc, mut is_opaque)) =
+        acquire_element_source(el, media, fonts, time, settings, res_scale)
+    else {
+        return;
+    };
+
+    let has_enabled_effects = el.effects.iter().any(|e| e.enabled);
+    let mut owned_frame: Option<RgbaFrame> = if has_enabled_effects || needs_pixel_pass {
+        Some((*src_arc).clone())
+    } else {
+        None
+    };
+
+    if let Some(ref mut cloned) = owned_frame {
+        if has_enabled_effects {
+            let eff_scale = cloned.width as f32 / cw.max(1.0);
+            apply_effects(cloned, &el.effects, eff_scale.max(0.25));
+        }
+        if needs_pixel_pass {
+            if let Some(active) = active_tr {
+                apply_transition_pixel_pass(cloned, active);
+                is_opaque = false;
+            }
+        }
+    }
+
+    let src_frame: &RgbaFrame = owned_frame.as_ref().unwrap_or(&src_arc);
+
+    let (fit_w, fit_h) = match &el.kind {
+        ElementKind::Video { .. } | ElementKind::Image { .. } => {
+            fit_within(src_frame.width as f32, src_frame.height as f32, out_w as f32, out_h as f32)
+        }
+        _ => (src_frame.width as f32, src_frame.height as f32),
+    };
+
+    let dst_w = (fit_w * tr.scale_x).max(1.0);
+    let dst_h = (fit_h * tr.scale_y).max(1.0);
+    let center_x = out_w as f32 * 0.5 + tr.x * res_scale;
+    let center_y = out_h as f32 * 0.5 + tr.y * (out_h as f32 / ch);
+
+    composite_transformed(
+        canvas,
+        src_frame,
+        is_opaque,
+        center_x,
+        center_y,
+        dst_w,
+        dst_h,
+        tr.rotation.to_radians(),
+        tr.flip_x,
+        tr.flip_y,
+        opacity,
+        el.blend_mode,
+        &el.masks,
+    );
 }
 
 fn hash_layer_key<T: serde::Serialize>(tag: u8, style: &T, res_scale: f32) -> u64 {
@@ -597,5 +840,113 @@ mod tests {
         // Center pixel should be colored by the rectangle (#38BDF8)
         let center = ((90 * 320 + 160) * 4) as usize;
         assert!(frame.data[center + 2] > 200);
+    }
+
+    #[test]
+    fn renders_cross_clip_dissolve_and_wipe_and_dip_transitions() {
+        let mut project = Project::new("TransitionTest");
+        project.settings.canvas_size = CanvasSize { width: 320, height: 180 };
+        let scene = project.active_scene_mut();
+
+        // Clip A (0s..2s): Full-canvas pure RED rectangle
+        let mut gs_a = GraphicStyle::new(GraphicShape::Rectangle);
+        gs_a.width = 320.0;
+        gs_a.height = 180.0;
+        gs_a.corner_radius = 0.0;
+        gs_a.fill_color = [255, 0, 0, 255];
+        let clip_a = TimelineElement::new_default(
+            "RedClip",
+            MediaTime::ZERO,
+            MediaTime::from_seconds(2.0),
+            ElementKind::Graphic(gs_a),
+        );
+
+        // Clip B (2s..4s): Full-canvas pure BLUE rectangle immediately adjacent to Clip A
+        let mut gs_b = GraphicStyle::new(GraphicShape::Rectangle);
+        gs_b.width = 320.0;
+        gs_b.height = 180.0;
+        gs_b.corner_radius = 0.0;
+        gs_b.fill_color = [0, 0, 255, 255];
+        let mut clip_b = TimelineElement::new_default(
+            "BlueClip",
+            MediaTime::from_seconds(2.0),
+            MediaTime::from_seconds(2.0),
+            ElementKind::Graphic(gs_b),
+        );
+        clip_b.transition_in = Some(ClipTransition::new(TransitionType::CrossDissolve, 1.0));
+
+        // Put both clips on the same track to trigger A -> B cross-clip transition
+        let main_track = scene.tracks.iter_mut().find(|t| t.is_main).unwrap();
+        main_track.elements.push(clip_a);
+        main_track.elements.push(clip_b);
+
+        let mut media = MediaStore::new();
+        let fonts = FontBank::new();
+
+        // 1) CrossDissolve midpoint (t = 2.5s -> p = 0.5): expect purple (~128, 0, 128)
+        let f_dissolve = render_scene_frame(
+            project.active_scene(),
+            &project.settings,
+            &mut media,
+            &fonts,
+            MediaTime::from_seconds(2.5),
+            320,
+            180,
+        );
+        let mid = ((90 * 320 + 160) * 4) as usize;
+        assert!(f_dissolve.data[mid] > 90 && f_dissolve.data[mid] < 165, "Expected blended R, got {}", f_dissolve.data[mid]);
+        assert!(f_dissolve.data[mid + 2] > 90 && f_dissolve.data[mid + 2] < 165, "Expected blended B, got {}", f_dissolve.data[mid + 2]);
+
+        // 2) WipeRight midpoint (t = 2.5s): left side should be Blue (Clip B), right side should be Red (Clip A)
+        {
+            let main_track = project.active_scene_mut().tracks.iter_mut().find(|t| t.is_main).unwrap();
+            main_track.elements[1].transition_in = Some(ClipTransition::new(TransitionType::WipeRight, 1.0));
+        }
+        let f_wipe = render_scene_frame(
+            project.active_scene(),
+            &project.settings,
+            &mut media,
+            &fonts,
+            MediaTime::from_seconds(2.5),
+            320,
+            180,
+        );
+        let left_px = ((90 * 320 + 40) * 4) as usize;
+        let right_px = ((90 * 320 + 280) * 4) as usize;
+        assert!(f_wipe.data[left_px + 2] > 230 && f_wipe.data[left_px] < 25, "WipeRight left should be Blue");
+        assert!(f_wipe.data[right_px] > 230 && f_wipe.data[right_px + 2] < 25, "WipeRight right should be Red");
+
+        // 3) DipToBlack midpoint (t = 2.5s -> p = 0.5): should be near pure black
+        {
+            let main_track = project.active_scene_mut().tracks.iter_mut().find(|t| t.is_main).unwrap();
+            main_track.elements[1].transition_in = Some(ClipTransition::new(TransitionType::DipToBlack, 1.0));
+        }
+        let f_dip = render_scene_frame(
+            project.active_scene(),
+            &project.settings,
+            &mut media,
+            &fonts,
+            MediaTime::from_seconds(2.5),
+            320,
+            180,
+        );
+        assert!(f_dip.data[mid] < 10 && f_dip.data[mid + 1] < 10 && f_dip.data[mid + 2] < 10, "DipToBlack midpoint should be black");
+
+        // 4) SlideLeft midpoint (t = 2.5s): left half shows pushed-out Red Clip A, right half shows incoming Blue Clip B
+        {
+            let main_track = project.active_scene_mut().tracks.iter_mut().find(|t| t.is_main).unwrap();
+            main_track.elements[1].transition_in = Some(ClipTransition::new(TransitionType::SlideLeft, 1.0));
+        }
+        let f_slide = render_scene_frame(
+            project.active_scene(),
+            &project.settings,
+            &mut media,
+            &fonts,
+            MediaTime::from_seconds(2.5),
+            320,
+            180,
+        );
+        assert!(f_slide.data[left_px] > 230, "SlideLeft left half should still show outgoing Red Clip A");
+        assert!(f_slide.data[right_px + 2] > 230, "SlideLeft right half should show incoming Blue Clip B");
     }
 }
