@@ -76,6 +76,8 @@ pub fn show_timeline_panel(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut U
     let mut del_track_idx: Option<usize> = None;
     let mut toggle_mute_idx: Option<usize> = None;
     let mut toggle_hide_idx: Option<usize> = None;
+    let mut move_up_idx: Option<usize> = None;
+    let mut move_down_idx: Option<usize> = None;
 
     ScrollArea::vertical()
         .id_salt("timeline-vert")
@@ -118,10 +120,21 @@ pub fn show_timeline_panel(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut U
                         .map(|t| (t.name.clone(), t.track_type, t.is_main, t.muted, t.hidden))
                         .collect();
 
+                    let main_idx = app
+                        .project
+                        .active_scene()
+                        .tracks
+                        .iter()
+                        .position(|t| t.is_main)
+                        .unwrap_or(0);
+
                     for (layout, (name, tt, is_main, muted, hidden)) in
                         layouts.iter().zip(tracks_meta.into_iter())
                     {
                         let idx = layout.track_idx;
+                        let is_overlay = !is_main && tt != TrackType::Audio;
+                        let can_move_up = is_overlay && idx > 0;
+                        let can_move_down = is_overlay && idx + 1 < main_idx;
                         let (row_rect, _) =
                             ui.allocate_exact_size(vec2(TRACK_HEADER_W, TRACK_H), Sense::hover());
                         let p = ui.painter_at(row_rect);
@@ -131,11 +144,12 @@ pub fn show_timeline_panel(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut U
                         let stripe = Rect::from_min_size(row_rect.min, vec2(4.0, row_rect.height()));
                         p.rect_filled(stripe, 2.0, track_clip_color(tt));
 
-                        let inner_rect = row_rect.shrink2(vec2(8.0, 4.0));
+                        let inner_rect = row_rect.shrink2(vec2(7.0, 4.0));
                         ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
                             ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
                                 ui.vertical(|ui| {
-                                    ui.label(RichText::new(&name).strong().size(11.5));
+                                    ui.label(RichText::new(&name).strong().size(11.0));
                                     ui.label(
                                         RichText::new(if is_main { "Main" } else { tt.label() })
                                             .size(9.5)
@@ -143,8 +157,31 @@ pub fn show_timeline_panel(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut U
                                     );
                                 });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
                                     if !is_main && ui.small_button("X").on_hover_text("Delete track").clicked() {
                                         del_track_idx = Some(idx);
+                                    }
+                                    if is_overlay {
+                                        if ui
+                                            .add_enabled(
+                                                can_move_down,
+                                                egui::Button::new(RichText::new("▼").size(9.0)).frame(false),
+                                            )
+                                            .on_hover_text("Move layer down (behind)")
+                                            .clicked()
+                                        {
+                                            move_down_idx = Some(idx);
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_move_up,
+                                                egui::Button::new(RichText::new("▲").size(9.0)).frame(false),
+                                            )
+                                            .on_hover_text("Move layer up (in front)")
+                                            .clicked()
+                                        {
+                                            move_up_idx = Some(idx);
+                                        }
                                     }
                                     if matches!(tt, TrackType::Video | TrackType::Audio) {
                                         let m_col = if muted {
@@ -238,6 +275,20 @@ pub fn show_timeline_panel(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut U
         if let Some(tr) = app.project.active_scene_mut().tracks.get_mut(idx) {
             tr.hidden = !tr.hidden;
             app.preview_dirty = true;
+        }
+    }
+    if let Some(idx) = move_up_idx {
+        app.push_undo();
+        if move_track_up(app.project.active_scene_mut(), idx) {
+            app.preview_dirty = true;
+            app.toast("Moved layer up (in front)");
+        }
+    }
+    if let Some(idx) = move_down_idx {
+        app.push_undo();
+        if move_track_down(app.project.active_scene_mut(), idx) {
+            app.preview_dirty = true;
+            app.toast("Moved layer down (behind)");
         }
     }
 }
@@ -1289,6 +1340,26 @@ fn show_clip_context_menu(app: &mut OpenCutApp, ui: &mut Ui, element_id: &str, _
         }
     }
 
+    // 6b. Bring forward / Send backward (z-layer ordering for visual clips!)
+    if !is_multi && el.is_visual() {
+        if menu_row_with_shortcut(ui, "Bring forward (layer up)", "", false) {
+            app.push_undo();
+            if bring_element_forward(app.project.active_scene_mut(), element_id) {
+                app.preview_dirty = true;
+                app.toast("Brought layer forward");
+            }
+            ui.close_menu();
+        }
+        if menu_row_with_shortcut(ui, "Send backward (layer down)", "", false) {
+            app.push_undo();
+            if send_element_backward(app.project.active_scene_mut(), element_id) {
+                app.preview_dirty = true;
+                app.toast("Sent layer backward");
+            }
+            ui.close_menu();
+        }
+    }
+
     // 7. Expand / Collapse keyframes (when element has keyframes)
     if has_kf {
         let kf_lbl = if is_expanded { "Collapse keyframes" } else { "Expand keyframes" };
@@ -1375,6 +1446,23 @@ fn show_track_context_menu(app: &mut OpenCutApp, ui: &mut Ui, track_idx: usize) 
         if menu_row_with_shortcut(ui, hide_lbl, "", false) {
             if let Some(tr) = app.project.active_scene_mut().tracks.get_mut(track_idx) {
                 tr.hidden = !tr.hidden;
+                app.preview_dirty = true;
+            }
+            ui.close_menu();
+        }
+    }
+
+    if !is_main && tt != TrackType::Audio {
+        if menu_row_with_shortcut(ui, "Move track up (in front)", "", false) {
+            app.push_undo();
+            if move_track_up(app.project.active_scene_mut(), track_idx) {
+                app.preview_dirty = true;
+            }
+            ui.close_menu();
+        }
+        if menu_row_with_shortcut(ui, "Move track down (behind)", "", false) {
+            app.push_undo();
+            if move_track_down(app.project.active_scene_mut(), track_idx) {
                 app.preview_dirty = true;
             }
             ui.close_menu();

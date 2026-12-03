@@ -116,6 +116,76 @@ pub fn sort_track_elements(track: &mut Track) {
     track.elements.sort_by_key(|e| e.start_time);
 }
 
+/// Moves a visual overlay track up one z-layer (closer to index 0 = rendered ON TOP).
+pub fn move_track_up(scene: &mut Scene, track_idx: usize) -> bool {
+    if track_idx == 0 || track_idx >= scene.tracks.len() {
+        return false;
+    }
+    if scene.tracks[track_idx].is_main || scene.tracks[track_idx].track_type == TrackType::Audio {
+        return false;
+    }
+    if scene.tracks[track_idx - 1].is_main || scene.tracks[track_idx - 1].track_type == TrackType::Audio {
+        return false;
+    }
+    scene.tracks.swap(track_idx, track_idx - 1);
+    true
+}
+
+/// Moves a visual overlay track down one z-layer (closer to Main Video = rendered BEHIND upper tracks).
+pub fn move_track_down(scene: &mut Scene, track_idx: usize) -> bool {
+    if track_idx + 1 >= scene.tracks.len() {
+        return false;
+    }
+    if scene.tracks[track_idx].is_main || scene.tracks[track_idx].track_type == TrackType::Audio {
+        return false;
+    }
+    if scene.tracks[track_idx + 1].is_main || scene.tracks[track_idx + 1].track_type == TrackType::Audio {
+        return false;
+    }
+    scene.tracks.swap(track_idx, track_idx + 1);
+    true
+}
+
+/// Brings an element forward in z-order (moves its overlay track up, or pops it out of Main Video to a new top track).
+pub fn bring_element_forward(scene: &mut Scene, element_id: &str) -> bool {
+    let Some(t_idx) = scene
+        .tracks
+        .iter()
+        .position(|t| t.elements.iter().any(|e| e.id == element_id))
+    else {
+        return false;
+    };
+    if scene.tracks[t_idx].track_type == TrackType::Audio {
+        return false;
+    }
+    if scene.tracks[t_idx].is_main {
+        // Move element from Main track to a new overlay track right above Main
+        if let Some(pos) = scene.tracks[t_idx].elements.iter().position(|e| e.id == element_id) {
+            let el = scene.tracks[t_idx].elements.remove(pos);
+            let tt = el.track_type();
+            let count = scene.tracks.iter().filter(|t| t.track_type == tt).count() + 1;
+            let mut new_tr = Track::new(format!("{} {}", tt.label(), count), tt, false);
+            new_tr.elements.push(el);
+            scene.tracks.insert(t_idx, new_tr);
+            return true;
+        }
+        return false;
+    }
+    move_track_up(scene, t_idx)
+}
+
+/// Sends an element backward in z-order (moves its overlay track down toward Main Video).
+pub fn send_element_backward(scene: &mut Scene, element_id: &str) -> bool {
+    let Some(t_idx) = scene
+        .tracks
+        .iter()
+        .position(|t| t.elements.iter().any(|e| e.id == element_id))
+    else {
+        return false;
+    };
+    move_track_down(scene, t_idx)
+}
+
 /// Splits selected elements (or any element under playhead if none selected) at `playhead`.
 pub fn split_at_playhead(
     scene: &mut Scene,
@@ -668,5 +738,54 @@ mod tests {
         let (_, right) = scene.find_element(&created[0]).unwrap();
         assert_eq!(right.trim_start, MediaTime::from_seconds(4.0));
         assert_eq!(right.duration, MediaTime::from_seconds(3.0));
+    }
+
+    #[test]
+    fn bring_forward_and_send_backward_reorder_overlay_tracks() {
+        let mut scene = Scene::new("LayerOrder", true);
+        let logo = TimelineElement::new_default(
+            "Logo",
+            MediaTime::ZERO,
+            MediaTime::from_seconds(5.0),
+            ElementKind::Image { media_id: "logo".to_string() },
+        );
+        // Put a dummy video on main track first so Logo goes to an overlay Video track
+        insert_element_smart(
+            &mut scene,
+            TimelineElement::new_default(
+                "BG",
+                MediaTime::ZERO,
+                MediaTime::from_seconds(5.0),
+                ElementKind::Video {
+                    media_id: "bg".to_string(),
+                    source_audio_enabled: false,
+                    volume: 1.0,
+                    speed: 1.0,
+                },
+            ),
+        );
+        let logo_id = insert_element_smart(&mut scene, logo);
+        let rect_id = insert_element_smart(
+            &mut scene,
+            TimelineElement::new_default(
+                "Rect",
+                MediaTime::ZERO,
+                MediaTime::from_seconds(5.0),
+                ElementKind::Graphic(GraphicStyle::new(GraphicShape::Rectangle)),
+            ),
+        );
+
+        let logo_idx = scene.tracks.iter().position(|t| t.elements.iter().any(|e| e.id == logo_id)).unwrap();
+        let rect_idx = scene.tracks.iter().position(|t| t.elements.iter().any(|e| e.id == rect_id)).unwrap();
+        assert!(rect_idx < logo_idx, "Rect starts above Logo");
+
+        assert!(bring_element_forward(&mut scene, &logo_id));
+        let logo_idx2 = scene.tracks.iter().position(|t| t.elements.iter().any(|e| e.id == logo_id)).unwrap();
+        let rect_idx2 = scene.tracks.iter().position(|t| t.elements.iter().any(|e| e.id == rect_id)).unwrap();
+        assert!(logo_idx2 < rect_idx2, "Logo should now be above Rect (rendered in front)");
+
+        assert!(send_element_backward(&mut scene, &logo_id));
+        let logo_idx3 = scene.tracks.iter().position(|t| t.elements.iter().any(|e| e.id == logo_id)).unwrap();
+        assert_eq!(logo_idx3, logo_idx);
     }
 }

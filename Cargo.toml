@@ -1,6 +1,6 @@
 [package]
 name = "opencut"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 description = "OpenCut — Standalone native Rust desktop video editor"
 license = "MIT"

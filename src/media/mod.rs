@@ -126,8 +126,9 @@ impl MediaStore {
             "mp4" | "mov" | "m4v" | "wmv" | "avi" | "mkv" | "webm" => {
                 let mut decoder = NativeVideoDecoder::open(path)?;
                 let info = decoder.info.clone();
-                if let Ok(first_frame) = decoder.decode_frame_at(0.0) {
-                    let thumb = make_thumbnail(&first_frame, 160, 90);
+                let thumb_t = (info.duration_sec * 0.1).min(1.5).max(0.0);
+                if let Ok(sample_frame) = decoder.decode_frame_at(thumb_t).or_else(|_| decoder.decode_frame_at(0.0)) {
+                    let thumb = make_thumbnail(&sample_frame, 160, 90);
                     self.thumbnails.insert(id.clone(), Arc::new(thumb));
                 }
                 let mut has_audio = info.has_audio;

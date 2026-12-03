@@ -4,14 +4,14 @@ A fast, standalone native Rust desktop video editor rebuilt from [opencut-app/op
 
 ![OpenCut Desktop Screenshot](./assets/screenshot.png)
 
-## Prebuilt Downloads (v1.1.0)
+## Prebuilt Downloads (v1.1.1)
 
 Both standalone builds are included in the repository and in [Releases](https://github.com/imranext/opencut-rust/releases):
 
 - **Windows (x64):** [`opencut.exe`](./opencut.exe) — Single standalone executable (~9.4 MB) with embedded OpenCut icon, zero external DLLs or FFmpeg required (native Windows Media Foundation H.264/AAC hardware decoding & MP4 export).
-- **Ubuntu / Debian Linux (amd64):** [`opencut_1.1.0_amd64.deb`](./opencut_1.1.0_amd64.deb) — Install with:
+- **Ubuntu / Debian Linux (amd64):** [`opencut_1.1.1_amd64.deb`](./opencut_1.1.1_amd64.deb) — Install with:
   ```bash
-  sudo apt install ./opencut_1.1.0_amd64.deb
+  sudo apt install ./opencut_1.1.1_amd64.deb
   ```
   Compatible with Ubuntu 22.04 LTS, 24.04 LTS, and newer (`glibc >= 2.35`), supporting both Wayland and X11.
 

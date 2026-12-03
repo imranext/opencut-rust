@@ -176,6 +176,7 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                     };
                     let is_highlighted = highlighted_id.as_deref() == Some(asset.id.as_str());
 
+                    let mut card_thumb_rect = egui::Rect::NOTHING;
                     let frame_resp = Frame::new()
                         .fill(if is_highlighted { pal.accent_blue.gamma_multiply(0.25) } else { pal.bg_card })
                         .stroke(Stroke::new(
@@ -188,10 +189,15 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                             ui.set_width(card_w - 10.0);
                             ui.vertical(|ui| {
                                 let img_w = (card_w - 10.0).max(60.0);
-                                if let Some(tex) = thumb_tex {
-                                    ui.add(egui::Image::new(&tex).fit_to_exact_size(vec2(img_w, thumb_h)).corner_radius(4.0));
+                                let thumb_resp = if let Some(tex) = thumb_tex {
+                                    ui.add(
+                                        egui::Image::new(&tex)
+                                            .fit_to_exact_size(vec2(img_w, thumb_h))
+                                            .corner_radius(4.0)
+                                            .sense(Sense::click()),
+                                    )
                                 } else {
-                                    let (rect, _) = ui.allocate_exact_size(vec2(img_w, thumb_h), Sense::hover());
+                                    let (rect, resp) = ui.allocate_exact_size(vec2(img_w, thumb_h), Sense::click());
                                     ui.painter().rect_filled(rect, 4.0, badge_col.gamma_multiply(0.45));
                                     ui.painter().text(
                                         rect.center(),
@@ -200,12 +206,45 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                                         egui::FontId::proportional(13.0),
                                         Color32::WHITE,
                                     );
+                                    resp
+                                };
+                                card_thumb_rect = thumb_resp.rect;
+                                if thumb_resp.double_clicked() {
+                                    to_add = Some(asset.id.clone());
                                 }
+                                thumb_resp.context_menu(|ui| {
+                                    ui.set_min_width(150.0);
+                                    if ui.button("Add to timeline").clicked() {
+                                        to_add = Some(asset.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Export clips").clicked() {
+                                        to_export = Some(asset.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68)))
+                                        .clicked()
+                                    {
+                                        to_remove = Some(asset.id.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+
                                 ui.horizontal(|ui| {
-                                    let short_name: String = asset.name.chars().take(14).collect();
+                                    let short_name: String = asset.name.chars().take(13).collect();
                                     ui.label(RichText::new(short_name).size(11.0).strong());
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("+").on_hover_text("Add to timeline").clicked() {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new("+").strong().color(Color32::WHITE))
+                                                    .fill(pal.accent_blue)
+                                                    .min_size(vec2(20.0, 18.0)),
+                                            )
+                                            .on_hover_text("Add to timeline at playhead")
+                                            .clicked()
+                                        {
                                             to_add = Some(asset.id.clone());
                                         }
                                     });
@@ -213,34 +252,7 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                                 ui.label(RichText::new(format!("{kind_tag} • {dur_str}")).size(10.0).color(pal.text_muted));
                             });
                         });
-
-                    let card_resp = ui.interact(
-                        frame_resp.response.rect,
-                        ui.id().with(("media-grid-card", &asset.id)),
-                        Sense::click(),
-                    );
-                    if card_resp.double_clicked() {
-                        to_add = Some(asset.id.clone());
-                    }
-                    card_resp.context_menu(|ui| {
-                        ui.set_min_width(150.0);
-                        if ui.button("Add to timeline").clicked() {
-                            to_add = Some(asset.id.clone());
-                            ui.close_menu();
-                        }
-                        if ui.button("Export clips").clicked() {
-                            to_export = Some(asset.id.clone());
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui
-                            .button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68)))
-                            .clicked()
-                        {
-                            to_remove = Some(asset.id.clone());
-                            ui.close_menu();
-                        }
-                    });
+                    let _ = (frame_resp, card_thumb_rect);
                 }
             });
         }
@@ -260,7 +272,7 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
             };
             let is_highlighted = highlighted_id.as_deref() == Some(asset.id.as_str());
 
-            let frame_resp = Frame::new()
+            Frame::new()
                 .fill(if is_highlighted { pal.accent_blue.gamma_multiply(0.25) } else { pal.bg_card })
                 .stroke(Stroke::new(
                     if is_highlighted { 2.0_f32 } else { 1.0_f32 },
@@ -270,10 +282,15 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if let Some(tex) = thumb_tex {
-                            ui.add(egui::Image::new(&tex).fit_to_exact_size(vec2(56.0, 34.0)).corner_radius(4.0));
+                        let thumb_resp = if let Some(tex) = thumb_tex {
+                            ui.add(
+                                egui::Image::new(&tex)
+                                    .fit_to_exact_size(vec2(56.0, 34.0))
+                                    .corner_radius(4.0)
+                                    .sense(Sense::click()),
+                            )
                         } else {
-                            let (rect, _) = ui.allocate_exact_size(vec2(56.0, 34.0), Sense::hover());
+                            let (rect, resp) = ui.allocate_exact_size(vec2(56.0, 34.0), Sense::click());
                             ui.painter().rect_filled(rect, 4.0, badge_col.gamma_multiply(0.45));
                             ui.painter().text(
                                 rect.center(),
@@ -282,7 +299,30 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                                 egui::FontId::proportional(11.0),
                                 Color32::WHITE,
                             );
+                            resp
+                        };
+                        if thumb_resp.double_clicked() {
+                            to_add = Some(asset.id.clone());
                         }
+                        thumb_resp.context_menu(|ui| {
+                            ui.set_min_width(150.0);
+                            if ui.button("Add to timeline").clicked() {
+                                to_add = Some(asset.id.clone());
+                                ui.close_menu();
+                            }
+                            if ui.button("Export clips").clicked() {
+                                to_export = Some(asset.id.clone());
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68)))
+                                .clicked()
+                            {
+                                to_remove = Some(asset.id.clone());
+                                ui.close_menu();
+                            }
+                        });
 
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&asset.name).strong().size(12.0));
@@ -298,40 +338,20 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                             if ui.small_button("X").on_hover_text("Delete").clicked() {
                                 to_remove = Some(asset.id.clone());
                             }
-                            if ui.small_button("+").on_hover_text("Add to timeline at playhead").clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("+").strong().color(Color32::WHITE))
+                                        .fill(pal.accent_blue)
+                                        .min_size(vec2(22.0, 20.0)),
+                                )
+                                .on_hover_text("Add to timeline at playhead")
+                                .clicked()
+                            {
                                 to_add = Some(asset.id.clone());
                             }
                         });
                     });
                 });
-
-            let card_resp = ui.interact(
-                frame_resp.response.rect,
-                ui.id().with(("media-card", &asset.id)),
-                Sense::click(),
-            );
-            if card_resp.double_clicked() {
-                to_add = Some(asset.id.clone());
-            }
-            card_resp.context_menu(|ui| {
-                ui.set_min_width(150.0);
-                if ui.button("Add to timeline").clicked() {
-                    to_add = Some(asset.id.clone());
-                    ui.close_menu();
-                }
-                if ui.button("Export clips").clicked() {
-                    to_export = Some(asset.id.clone());
-                    ui.close_menu();
-                }
-                ui.separator();
-                if ui
-                    .button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68)))
-                    .clicked()
-                {
-                    to_remove = Some(asset.id.clone());
-                    ui.close_menu();
-                }
-            });
         }
     }
 
