@@ -2,6 +2,8 @@
 
 A fast, standalone native Rust desktop video editor rebuilt from [opencut-app/opencut-classic](https://github.com/opencut-app/opencut-classic) for **Windows** and **Ubuntu Linux**.
 
+![OpenCut Desktop Screenshot](./assets/screenshot.png)
+
 ## Prebuilt Downloads (v1.1.0)
 
 Both standalone builds are included in the repository and in [Releases](https://github.com/imranext/opencut-rust/releases):
