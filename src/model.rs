@@ -793,6 +793,74 @@ impl TimelineElement {
         )
     }
 
+    pub fn can_be_hidden(&self) -> bool {
+        !matches!(self.kind, ElementKind::Audio { .. } | ElementKind::EffectLayer(_))
+    }
+
+    pub fn media_id(&self) -> Option<&str> {
+        match &self.kind {
+            ElementKind::Video { media_id, .. }
+            | ElementKind::Image { media_id }
+            | ElementKind::Audio { media_id, .. } => Some(media_id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn has_audio_capability(&self) -> bool {
+        matches!(self.kind, ElementKind::Audio { .. } | ElementKind::Video { .. })
+    }
+
+    pub fn is_muted(&self) -> bool {
+        match &self.kind {
+            ElementKind::Audio { muted, .. } => *muted,
+            ElementKind::Video { source_audio_enabled, volume, .. } => {
+                !*source_audio_enabled || *volume <= 1e-4
+            }
+            _ => false,
+        }
+    }
+
+    pub fn toggle_muted(&mut self) {
+        match &mut self.kind {
+            ElementKind::Audio { muted, .. } => *muted = !*muted,
+            ElementKind::Video { source_audio_enabled, .. } => {
+                *source_audio_enabled = !*source_audio_enabled;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn playback_speed(&self) -> f64 {
+        match &self.kind {
+            ElementKind::Video { speed, .. } | ElementKind::Audio { speed, .. } => {
+                (*speed).clamp(0.1, 8.0) as f64
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Sets the base property AND if that channel is already keyframed, inserts/updates the keyframe at `local_t`!
+    pub fn set_animated_or_base(&mut self, prop: AnimProperty, local_t: f64, val: f32) {
+        match prop {
+            AnimProperty::PositionX => self.transform.x = val,
+            AnimProperty::PositionY => self.transform.y = val,
+            AnimProperty::ScaleX => self.transform.scale_x = val.max(0.01),
+            AnimProperty::ScaleY => self.transform.scale_y = val.max(0.01),
+            AnimProperty::Rotation => self.transform.rotation = val,
+            AnimProperty::Opacity => self.opacity = val.clamp(0.0, 1.0),
+            AnimProperty::Volume => match &mut self.kind {
+                ElementKind::Audio { volume, .. } | ElementKind::Video { volume, .. } => {
+                    *volume = val.clamp(0.0, 2.0);
+                }
+                _ => {}
+            },
+        }
+        if self.animations.channels.contains_key(&prop) {
+            self.animations
+                .set_keyframe(prop, local_t.max(0.0), val, CubicBezier::EASE_IN_OUT);
+        }
+    }
+
     pub fn evaluated_transform(&self, timeline_time: MediaTime) -> Transform2D {
         let local = (timeline_time - self.start_time).to_seconds().max(0.0);
         Transform2D {
@@ -914,6 +982,8 @@ pub struct Bookmark {
     pub time: MediaTime,
     pub note: String,
     pub color: [u8; 4],
+    #[serde(default)]
+    pub duration: MediaTime,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1039,5 +1109,21 @@ mod tests {
         assert!((anim.evaluate(AnimProperty::Opacity, 0.0, 1.0) - 0.0).abs() < 1e-4);
         assert!((anim.evaluate(AnimProperty::Opacity, 1.0, 1.0) - 0.5).abs() < 1e-4);
         assert!((anim.evaluate(AnimProperty::Opacity, 2.0, 1.0) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn auto_keyframing_updates_animated_property() {
+        let mut el = TimelineElement::new_default(
+            "Clip",
+            MediaTime::ZERO,
+            MediaTime::from_seconds(4.0),
+            ElementKind::Text(TextStyle::default()),
+        );
+        el.animations.set_keyframe(AnimProperty::Opacity, 0.0, 0.0, CubicBezier::LINEAR);
+        el.animations.set_keyframe(AnimProperty::Opacity, 4.0, 1.0, CubicBezier::LINEAR);
+
+        // Editing opacity at t=2.0s should update/insert a keyframe so evaluation returns 0.85!
+        el.set_animated_or_base(AnimProperty::Opacity, 2.0, 0.85);
+        assert!((el.evaluated_opacity(MediaTime::from_seconds(2.0)) - 0.85).abs() < 1e-4);
     }
 }

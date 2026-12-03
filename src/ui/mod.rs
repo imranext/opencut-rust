@@ -29,17 +29,21 @@ impl eframe::App for OpenCutApp {
             self.import_files(dropped_paths);
         }
 
-        // Advance playback clock smoothly
+        // Advance playback clock smoothly (only re-render preview when crossing a frame boundary!)
         if self.is_playing {
             let now = Instant::now();
             let dt = now.duration_since(self.last_tick).as_secs_f64();
             self.last_tick = now;
             if dt > 0.0 && dt < 0.5 {
                 self.playhead = self.playhead + MediaTime::from_seconds(dt);
-                self.preview_dirty = true;
+                let cur_frame = self.playhead.to_frame_floor(self.project.settings.fps);
+                if self.last_rendered_frame_idx != Some(cur_frame) {
+                    self.preview_dirty = true;
+                }
                 let total = self.project.active_scene().total_duration();
                 if total > MediaTime::ZERO && self.playhead >= total {
                     self.playhead = total;
+                    self.preview_dirty = true;
                     self.stop_playback();
                 }
             }

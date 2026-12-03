@@ -1,36 +1,34 @@
-# OpenCut Classic (Native Rust Edition)
+# OpenCut
 
-A standalone native Rust desktop rebuild of [opencut-app/opencut-classic](https://github.com/opencut-app/opencut-classic) — a fast, private, multi-track video editor for **Windows** and **Ubuntu Linux**.
+A fast, standalone native Rust desktop video editor rebuilt from [opencut-app/opencut-classic](https://github.com/opencut-app/opencut-classic) for **Windows** and **Ubuntu Linux**.
 
-## Prebuilt Downloads
+## Prebuilt Downloads (v1.1.0)
 
-Both standalone builds are included directly in this repository:
+Both standalone builds are included in the repository and in [Releases](https://github.com/imranext/opencut-rust/releases):
 
-- **Windows (x64):** [`opencut.exe`](./opencut.exe) — Single standalone executable (~9.2 MB), zero external DLLs or FFmpeg required (uses native Windows Media Foundation for H.264/AAC decoding & MP4 export).
-- **Ubuntu / Debian Linux (amd64):** [`opencut_1.0.0_amd64.deb`](./opencut_1.0.0_amd64.deb) — Install with:
+- **Windows (x64):** [`opencut.exe`](./opencut.exe) — Single standalone executable (~9.4 MB) with embedded OpenCut icon, zero external DLLs or FFmpeg required (native Windows Media Foundation H.264/AAC hardware decoding & MP4 export).
+- **Ubuntu / Debian Linux (amd64):** [`opencut_1.1.0_amd64.deb`](./opencut_1.1.0_amd64.deb) — Install with:
   ```bash
-  sudo apt install ./opencut_1.0.0_amd64.deb
+  sudo apt install ./opencut_1.1.0_amd64.deb
   ```
   Compatible with Ubuntu 22.04 LTS, 24.04 LTS, and newer (`glibc >= 2.35`), supporting both Wayland and X11.
 
-## Features
+## Highlights
 
-- **Multi-Track Timeline:** Video, Text, Graphic/Sticker, Effect, and Audio tracks with filmstrip thumbnails, real audio waveforms, magnetic snapping (`N`), ripple editing, split (`S`), trim left/right (`Q`/`W`), freeze frame, extract source audio, bookmarks (`B`), multi-scene switching, and undo/redo (`Ctrl+Z`/`Ctrl+Y`).
-- **Compositor & Effects:** 17 blend modes, 9 visual effects (Gaussian Blur, Color Adjustment, Vignette, Grayscale, Sepia, Invert, Pixelate, Sharpen, Chromatic Aberration), 7 feathered & invertible SDF masks (Rectangle, Ellipse, Split, Cinematic Bars, Diamond, Star, Heart), TrueType text styling, vector shapes, and stickers.
-- **Keyframes & Transitions:** Per-property keyframe animation with cubic-bezier easing graph and 8 transition presets.
-- **Audio & Subtitles:** MP3/WAV/OGG/FLAC/AAC decoding, live multi-track audio mixing & playback, 8 offline synthesized SFX, and `.srt` subtitle import.
-- **Export Formats:** MP4 (H.264 + AAC), Animated GIF, PNG Image Sequence, and WAV Audio (48 kHz stereo).
-- **Project Files:** Save and reopen projects as `.opencut` JSON files, with OS drag-and-drop import.
+- **100+ FPS 1080p MP4 Export Pipeline:** Multi-threaded producer/consumer decode + compositor + H.264/AAC encode pipeline, hardware-accelerated Media Foundation transforms, zero-copy `Arc` frame handling, fast-path memcpy & fixed-point integer compositing, and text/shape/sticker raster caching.
+- **Full Multi-Track Timeline & Context Menus:**
+  - Right-click context menus on **Timeline Clips** (`Split`, `Copy`, `Duplicate`, `Mute/Unmute`, `Extract/Recover audio`, `Hide/Show`, `Expand/Collapse keyframes`, `Reveal media`, `Replace media`, `Delete`), **Empty Tracks** (`Paste`, `Mute/Hide/Delete track`), **Preview Canvas** (`Fit to screen`, `Full screen`, `Save snapshot`, `Copy snapshot`, `Show bookmark notes`), **Media Items** (`Add to timeline`, `Export clips`, `Delete`), and **Bookmarks** (edit note, color, duration range).
+  - Speed-aware splitting & trimming (`S`, `Q`, `W`, left/right edge handles), inline expandable keyframe lanes with keyframe dragging, marquee box selection & multi-clip group move, magnetic snapping (`N`), ripple editing, freeze frame, and multi-scene switcher.
+- **Compositor, Effects, Masks & Keyframes:** 17 blend modes, 9 visual effects, 7 feathered & invertible SDF masks, TrueType typography, vector shapes, 10 stickers, auto-keyframing with cubic-bezier easing graph, and 8 transition presets.
+- **Preview Canvas:** On-canvas drag, corner scale, top rotation handle with angle snapping, clickable editable timecode (`HH:MM:SS:FF`), zoom (`Fit`, `25%`–`200%`), fullscreen toggle, and live bookmark notes overlay.
+- **Audio & Subtitles:** MP3/WAV/OGG/FLAC/AAC decoding, real-time multi-track audio mixing & playback, 8 offline synthesized SFX, `.srt` subtitle import, and MP4/GIF/PNG/WAV export.
 
 ## Building from Source
 
 Requires Rust (`cargo` / `rustc`):
 
 ```bash
-# Run unit & integration tests
-cargo test
-
-# Build optimized release binary
+cargo test --release
 cargo build --release
 ```
 

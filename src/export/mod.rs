@@ -2,15 +2,16 @@ use crate::compositor::render_scene_frame;
 use crate::compositor::text::FontBank;
 use crate::media::ExportMediaSnapshot;
 use crate::media::audio::{TARGET_SAMPLE_RATE, mix_scene_audio};
-use crate::media::video_mf::NativeMp4Writer;
+use crate::media::video_mf::{NativeMp4Writer, RgbaFrame};
 use crate::model::{ProjectSettings, Scene};
 use crate::time::{FrameRate, MediaTime};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -207,15 +208,42 @@ fn export_mp4(
     config: &ExportConfig,
     total_sec: f64,
     tx: &Sender<ExportProgress>,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    let mut media = media_snapshot.into_local_store();
-    let fonts = FontBank::new();
     let w = (settings.canvas_size.width & !1).max(2);
     let h = (settings.canvas_size.height & !1).max(2);
     let fps = config.fps;
     let total_frames = ((total_sec * fps.as_f64()).ceil() as u64).max(1);
     let bitrate = config.quality.video_bitrate_bps(w, h);
+    let started = Instant::now();
+
+    // Mix audio upfront if requested (runs fast in parallel while encoder warms up)
+    let mixed_audio = if config.include_audio {
+        mix_scene_audio(scene, &media_snapshot.audio, 0.0, total_sec, 1.0)
+    } else {
+        Vec::new()
+    };
+
+    // Pipeline frame decoding+compositing (producer thread) with H.264 encoding (consumer on this thread)!
+    let (frame_tx, frame_rx) = bounded::<RgbaFrame>(4);
+    let prod_scene = scene.clone();
+    let prod_settings = settings.clone();
+    let prod_cancel = cancel.clone();
+
+    let producer = thread::spawn(move || {
+        let mut media = media_snapshot.into_local_store();
+        let fonts = FontBank::new();
+        for f in 0..total_frames {
+            if prod_cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let time = MediaTime::from_frame(f as i64, fps);
+            let frame = render_scene_frame(&prod_scene, &prod_settings, &mut media, &fonts, time, w, h);
+            if frame_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
 
     let mut writer = NativeMp4Writer::create(
         &config.output_path,
@@ -227,35 +255,40 @@ fn export_mp4(
         config.include_audio,
     )?;
 
-    for f in 0..total_frames {
+    let mut encoded = 0u64;
+    let mut cancelled = false;
+    while let Ok(frame) = frame_rx.recv() {
         if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
+            cancelled = true;
+            break;
         }
-        let time = MediaTime::from_frame(f as i64, fps);
-        let frame = render_scene_frame(scene, settings, &mut media, &fonts, time, w, h);
         writer.write_video_frame(&frame)?;
+        encoded += 1;
 
-        if f % 2 == 0 || f + 1 == total_frames {
-            let frac = (f + 1) as f32 / total_frames as f32 * if config.include_audio { 0.88 } else { 0.98 };
+        if encoded % 3 == 0 || encoded == total_frames {
+            let elapsed = started.elapsed().as_secs_f64().max(0.01);
+            let enc_fps = encoded as f64 / elapsed;
+            let frac = encoded as f32 / total_frames as f32 * if config.include_audio { 0.90 } else { 0.98 };
             let _ = tx.send(ExportProgress::Running {
                 fraction: frac,
-                message: format!("Encoding video frame {} / {}", f + 1, total_frames),
+                message: format!("Encoding {} / {} frames ({:.0} fps)", encoded, total_frames, enc_fps),
             });
         }
     }
 
-    if config.include_audio {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
+    drop(frame_rx);
+    let _ = producer.join();
+
+    if cancelled || cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+
+    if config.include_audio && !mixed_audio.is_empty() {
         let _ = tx.send(ExportProgress::Running {
-            fraction: 0.92,
-            message: "Mixing & encoding AAC audio...".to_string(),
+            fraction: 0.93,
+            message: "Encoding AAC audio...".to_string(),
         });
-        let mixed = mix_scene_audio(scene, &media.audio, 0.0, total_sec, 1.0);
-        if !mixed.is_empty() {
-            writer.write_audio_stereo_f32(&mixed)?;
-        }
+        writer.write_audio_stereo_f32(&mixed_audio)?;
     }
 
     let _ = tx.send(ExportProgress::Running {
@@ -434,7 +467,7 @@ mod tests {
             video_paths: Default::default(),
         };
         let (tx, _rx) = unbounded();
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let ok = export_mp4(
             project.active_scene(),
             &project.settings,
@@ -460,6 +493,72 @@ mod tests {
         let center = ((90 * 320 + 160) * 4) as usize;
         assert!(frame.data[center + 2] > 180, "Expected blue center pixel, got {:?}", &frame.data[center..center+4]);
 
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn benchmark_1080p_export_speed() {
+        let mut project = Project::new("Bench1080p");
+        project.settings.canvas_size = CanvasSize::HD_16_9;
+        project.settings.fps = FrameRate::FPS_30;
+
+        let mut ts = TextStyle::default();
+        ts.content = "OpenCut 1080p Benchmark".to_string();
+        ts.font_size = 84.0;
+        crate::timeline_ops::insert_element_smart(
+            project.active_scene_mut(),
+            TimelineElement::new_default(
+                "Title",
+                MediaTime::ZERO,
+                MediaTime::from_seconds(2.0),
+                ElementKind::Text(ts),
+            ),
+        );
+        let mut shape = GraphicStyle::new(GraphicShape::Rectangle);
+        shape.width = 1920.0;
+        shape.height = 1080.0;
+        shape.fill_color = [30, 58, 138, 255];
+        crate::timeline_ops::insert_element_smart(
+            project.active_scene_mut(),
+            TimelineElement::new_default(
+                "BG",
+                MediaTime::ZERO,
+                MediaTime::from_seconds(2.0),
+                ElementKind::Graphic(shape),
+            ),
+        );
+
+        let out_path = std::env::temp_dir().join("opencut_bench_1080p.mp4");
+        let _ = std::fs::remove_file(&out_path);
+        let config = ExportConfig {
+            format: ExportFormat::Mp4,
+            quality: ExportQuality::High,
+            include_audio: true,
+            fps: FrameRate::FPS_30,
+            output_path: out_path.clone(),
+        };
+        let snapshot = crate::media::ExportMediaSnapshot {
+            images: Default::default(),
+            audio: Default::default(),
+            video_paths: Default::default(),
+        };
+        let (tx, _rx) = unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let ok = export_mp4(
+            project.active_scene(),
+            &project.settings,
+            snapshot,
+            &config,
+            2.0,
+            &tx,
+            &cancel,
+        )
+        .expect("1080p export failed");
+        let dt = t0.elapsed().as_secs_f64();
+        println!("1080p 60-frame H.264+AAC MP4 export: {:.2}s ({:.1} fps)", dt, 60.0 / dt);
+        assert!(ok);
+        assert!(out_path.exists());
         let _ = std::fs::remove_file(&out_path);
     }
 }

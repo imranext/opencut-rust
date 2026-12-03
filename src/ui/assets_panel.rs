@@ -3,9 +3,9 @@ use crate::media::sfx::{BUILTIN_SFX, SFX_SAMPLE_RATE, synthesize_sfx};
 use crate::model::*;
 use crate::time::{FrameRate, MediaTime, TimeCodeFormat, format_timecode};
 use crate::timeline_ops::*;
-use crate::ui::state::{AssetsTab, OpenCutApp};
+use crate::ui::state::{AssetsTab, MediaSortKey, OpenCutApp};
 use crate::ui::theme::{Palette, track_clip_color};
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, vec2};
 
 pub fn show_assets_panel(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: Palette) {
     ui.horizontal_top(|ui| {
@@ -65,7 +65,7 @@ pub fn show_assets_panel(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui,
 fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: Palette) {
     ui.horizontal(|ui| {
         if ui
-            .button(RichText::new("+ Import Media").strong())
+            .button(RichText::new("+ Import").strong())
             .clicked()
         {
             if let Some(files) = rfd::FileDialog::new()
@@ -79,9 +79,25 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
             }
         }
         let view_lbl = if app.media_grid_view { "List" } else { "Grid" };
-        if ui.button(view_lbl).clicked() {
+        if ui.button(view_lbl).on_hover_text("Toggle grid/list view").clicked() {
             app.media_grid_view = !app.media_grid_view;
         }
+        let arrow = if app.media_sort_asc { "↑" } else { "↓" };
+        ui.menu_button(format!("{} {}", app.media_sort_by.label(), arrow), |ui| {
+            for &(key, label) in MediaSortKey::ALL {
+                let active = app.media_sort_by == key;
+                let text = if active { format!("{label} {arrow}") } else { label.to_string() };
+                if ui.selectable_label(active, text).clicked() {
+                    if app.media_sort_by == key {
+                        app.media_sort_asc = !app.media_sort_asc;
+                    } else {
+                        app.media_sort_by = key;
+                        app.media_sort_asc = true;
+                    }
+                    ui.close_menu();
+                }
+            }
+        });
     });
 
     ui.add(
@@ -101,7 +117,7 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("No media yet").strong());
                     ui.label(
-                        RichText::new("Click '+ Import Media' or drag & drop\nMP4, MOV, PNG, JPG, MP3, WAV, SRT files here")
+                        RichText::new("Click '+ Import' or drag & drop\nMP4, MOV, PNG, JPG, MP3, WAV, SRT files here")
                             .small()
                             .color(pal.text_muted),
                     );
@@ -111,7 +127,7 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
     }
 
     let query = app.media_search.to_ascii_lowercase();
-    let assets: Vec<MediaAsset> = app
+    let mut assets: Vec<MediaAsset> = app
         .project
         .media_assets
         .iter()
@@ -119,73 +135,214 @@ fn show_media_tab(app: &mut OpenCutApp, ctx: &egui::Context, ui: &mut Ui, pal: P
         .cloned()
         .collect();
 
+    assets.sort_by(|a, b| {
+        let ord = match app.media_sort_by {
+            MediaSortKey::Name => a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()),
+            MediaSortKey::Type => format!("{:?}", a.kind).cmp(&format!("{:?}", b.kind)),
+            MediaSortKey::Duration => a.duration.cmp(&b.duration),
+            MediaSortKey::Size => a.file_size.cmp(&b.file_size),
+        };
+        if app.media_sort_asc { ord } else { ord.reverse() }
+    });
+
+    let highlighted_id = app
+        .highlight_media_id
+        .as_ref()
+        .and_then(|(id, at)| if at.elapsed().as_secs_f32() < 3.0 { Some(id.clone()) } else { None });
+
     let mut to_add: Option<String> = None;
+    let mut to_export: Option<String> = None;
     let mut to_remove: Option<String> = None;
 
-    for asset in &assets {
-        let thumb_tex = app.get_thumb_texture(ctx, &asset.id);
-        let dur_str = format_timecode(asset.duration, TimeCodeFormat::MmSs, app.project.settings.fps);
-        let badge_col = match asset.kind {
-            MediaKind::Video => pal.accent_blue,
-            MediaKind::Image => Color32::from_rgb(34, 197, 94),
-            MediaKind::Audio => track_clip_color(TrackType::Audio),
-        };
-        let kind_tag = match asset.kind {
-            MediaKind::Video => "VID",
-            MediaKind::Image => "IMG",
-            MediaKind::Audio => "AUD",
-        };
+    if app.media_grid_view {
+        let avail_w = ui.available_width().max(180.0);
+        let card_w = ((avail_w - 8.0) * 0.5).max(96.0);
+        let thumb_h = (card_w * 9.0 / 16.0).clamp(54.0, 96.0);
 
-        Frame::new()
-            .fill(pal.bg_card)
-            .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::same(6))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(tex) = thumb_tex {
-                        ui.add(egui::Image::new(&tex).fit_to_exact_size(vec2(56.0, 34.0)).corner_radius(4.0));
-                    } else {
-                        let (rect, _) = ui.allocate_exact_size(vec2(56.0, 34.0), egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 4.0, badge_col.gamma_multiply(0.45));
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            kind_tag,
-                            egui::FontId::proportional(11.0),
-                            Color32::WHITE,
-                        );
+        for chunk in assets.chunks(2) {
+            ui.horizontal_top(|ui| {
+                for asset in chunk {
+                    let thumb_tex = app.get_thumb_texture(ctx, &asset.id);
+                    let dur_str = format_timecode(asset.duration, TimeCodeFormat::MmSs, app.project.settings.fps);
+                    let badge_col = match asset.kind {
+                        MediaKind::Video => pal.accent_blue,
+                        MediaKind::Image => Color32::from_rgb(34, 197, 94),
+                        MediaKind::Audio => track_clip_color(TrackType::Audio),
+                    };
+                    let kind_tag = match asset.kind {
+                        MediaKind::Video => "VID",
+                        MediaKind::Image => "IMG",
+                        MediaKind::Audio => "AUD",
+                    };
+                    let is_highlighted = highlighted_id.as_deref() == Some(asset.id.as_str());
+
+                    let frame_resp = Frame::new()
+                        .fill(if is_highlighted { pal.accent_blue.gamma_multiply(0.25) } else { pal.bg_card })
+                        .stroke(Stroke::new(
+                            if is_highlighted { 2.0_f32 } else { 1.0_f32 },
+                            if is_highlighted { pal.accent_cyan } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 10.0);
+                            ui.vertical(|ui| {
+                                let img_w = (card_w - 10.0).max(60.0);
+                                if let Some(tex) = thumb_tex {
+                                    ui.add(egui::Image::new(&tex).fit_to_exact_size(vec2(img_w, thumb_h)).corner_radius(4.0));
+                                } else {
+                                    let (rect, _) = ui.allocate_exact_size(vec2(img_w, thumb_h), Sense::hover());
+                                    ui.painter().rect_filled(rect, 4.0, badge_col.gamma_multiply(0.45));
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        kind_tag,
+                                        egui::FontId::proportional(13.0),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                ui.horizontal(|ui| {
+                                    let short_name: String = asset.name.chars().take(14).collect();
+                                    ui.label(RichText::new(short_name).size(11.0).strong());
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("+").on_hover_text("Add to timeline").clicked() {
+                                            to_add = Some(asset.id.clone());
+                                        }
+                                    });
+                                });
+                                ui.label(RichText::new(format!("{kind_tag} • {dur_str}")).size(10.0).color(pal.text_muted));
+                            });
+                        });
+
+                    let card_resp = ui.interact(
+                        frame_resp.response.rect,
+                        ui.id().with(("media-grid-card", &asset.id)),
+                        Sense::click(),
+                    );
+                    if card_resp.double_clicked() {
+                        to_add = Some(asset.id.clone());
                     }
-
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&asset.name).strong().size(12.0));
-                        let meta = if asset.width > 0 {
-                            format!("{kind_tag} • {}x{} • {dur_str}", asset.width, asset.height)
-                        } else {
-                            format!("{kind_tag} • {dur_str}")
-                        };
-                        ui.label(RichText::new(meta).small().color(pal.text_muted));
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("X").on_hover_text("Remove asset").clicked() {
-                            to_remove = Some(asset.id.clone());
-                        }
-                        if ui.small_button("+").on_hover_text("Add to timeline at playhead").clicked() {
+                    card_resp.context_menu(|ui| {
+                        ui.set_min_width(150.0);
+                        if ui.button("Add to timeline").clicked() {
                             to_add = Some(asset.id.clone());
+                            ui.close_menu();
                         }
+                        if ui.button("Export clips").clicked() {
+                            to_export = Some(asset.id.clone());
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68)))
+                            .clicked()
+                        {
+                            to_remove = Some(asset.id.clone());
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+        }
+    } else {
+        for asset in &assets {
+            let thumb_tex = app.get_thumb_texture(ctx, &asset.id);
+            let dur_str = format_timecode(asset.duration, TimeCodeFormat::MmSs, app.project.settings.fps);
+            let badge_col = match asset.kind {
+                MediaKind::Video => pal.accent_blue,
+                MediaKind::Image => Color32::from_rgb(34, 197, 94),
+                MediaKind::Audio => track_clip_color(TrackType::Audio),
+            };
+            let kind_tag = match asset.kind {
+                MediaKind::Video => "VID",
+                MediaKind::Image => "IMG",
+                MediaKind::Audio => "AUD",
+            };
+            let is_highlighted = highlighted_id.as_deref() == Some(asset.id.as_str());
+
+            let frame_resp = Frame::new()
+                .fill(if is_highlighted { pal.accent_blue.gamma_multiply(0.25) } else { pal.bg_card })
+                .stroke(Stroke::new(
+                    if is_highlighted { 2.0_f32 } else { 1.0_f32 },
+                    if is_highlighted { pal.accent_cyan } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(tex) = thumb_tex {
+                            ui.add(egui::Image::new(&tex).fit_to_exact_size(vec2(56.0, 34.0)).corner_radius(4.0));
+                        } else {
+                            let (rect, _) = ui.allocate_exact_size(vec2(56.0, 34.0), Sense::hover());
+                            ui.painter().rect_filled(rect, 4.0, badge_col.gamma_multiply(0.45));
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                kind_tag,
+                                egui::FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&asset.name).strong().size(12.0));
+                            let meta = if asset.width > 0 {
+                                format!("{kind_tag} • {}x{} • {dur_str}", asset.width, asset.height)
+                            } else {
+                                format!("{kind_tag} • {dur_str}")
+                            };
+                            ui.label(RichText::new(meta).small().color(pal.text_muted));
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("X").on_hover_text("Delete").clicked() {
+                                to_remove = Some(asset.id.clone());
+                            }
+                            if ui.small_button("+").on_hover_text("Add to timeline at playhead").clicked() {
+                                to_add = Some(asset.id.clone());
+                            }
+                        });
                     });
                 });
+
+            let card_resp = ui.interact(
+                frame_resp.response.rect,
+                ui.id().with(("media-card", &asset.id)),
+                Sense::click(),
+            );
+            if card_resp.double_clicked() {
+                to_add = Some(asset.id.clone());
+            }
+            card_resp.context_menu(|ui| {
+                ui.set_min_width(150.0);
+                if ui.button("Add to timeline").clicked() {
+                    to_add = Some(asset.id.clone());
+                    ui.close_menu();
+                }
+                if ui.button("Export clips").clicked() {
+                    to_export = Some(asset.id.clone());
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68)))
+                    .clicked()
+                {
+                    to_remove = Some(asset.id.clone());
+                    ui.close_menu();
+                }
             });
+        }
     }
 
     if let Some(id) = to_add {
         app.add_media_asset_to_timeline(&id);
     }
+    if let Some(id) = to_export {
+        app.export_single_media_asset(&id);
+    }
     if let Some(id) = to_remove {
-        app.project.media_assets.retain(|a| a.id != id);
-        app.media.remove_asset(&id);
-        app.thumb_textures.remove(&id);
+        app.remove_media_asset(&id);
     }
 }
 

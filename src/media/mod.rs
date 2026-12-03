@@ -19,6 +19,9 @@ pub struct MediaStore {
     /// Small frame cache: (media_id, quantized_frame_idx) -> RgbaFrame
     frame_cache: HashMap<(String, i64), Arc<RgbaFrame>>,
     frame_cache_order: Vec<(String, i64)>,
+    /// Rasterized text / graphic / sticker cache keyed by content+scale hash
+    layer_cache: HashMap<u64, Arc<RgbaFrame>>,
+    layer_cache_order: Vec<u64>,
 }
 
 impl Default for MediaStore {
@@ -37,7 +40,26 @@ impl MediaStore {
             video_decoders: HashMap::new(),
             frame_cache: HashMap::new(),
             frame_cache_order: Vec::new(),
+            layer_cache: HashMap::new(),
+            layer_cache_order: Vec::new(),
         }
+    }
+
+    pub fn get_or_render_layer<F>(&mut self, key: u64, render_fn: F) -> Arc<RgbaFrame>
+    where
+        F: FnOnce() -> RgbaFrame,
+    {
+        if let Some(hit) = self.layer_cache.get(&key) {
+            return hit.clone();
+        }
+        let arc = Arc::new(render_fn());
+        self.layer_cache.insert(key, arc.clone());
+        self.layer_cache_order.push(key);
+        if self.layer_cache_order.len() > 64 {
+            let old = self.layer_cache_order.remove(0);
+            self.layer_cache.remove(&old);
+        }
+        arc
     }
 
     pub fn import_file(&mut self, path: &Path) -> Result<MediaAsset, String> {
@@ -255,11 +277,10 @@ impl MediaStore {
         }
 
         let decoder_arc = self.video_decoders.get(media_id)?.clone();
-        let frame = {
+        let arc_frame = {
             let mut guard = decoder_arc.lock().ok()?;
             guard.decode_frame_at(time_sec).ok()?
         };
-        let arc_frame = Arc::new(frame);
         self.frame_cache.insert(cache_key.clone(), arc_frame.clone());
         self.frame_cache_order.push(cache_key);
         if self.frame_cache_order.len() > 48 {

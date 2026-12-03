@@ -138,12 +138,14 @@ pub fn split_at_playhead(
             let left_dur = playhead - el.start_time;
             let right_dur = el.end_time() - playhead;
             let split_local_sec = left_dur.to_seconds();
+            let src_advance = MediaTime::from_seconds(split_local_sec * el.playback_speed());
+            let src_right = MediaTime::from_seconds(right_dur.to_seconds() * el.playback_speed());
 
             let mut right = el.clone();
             right.id = new_id();
             right.start_time = playhead;
             right.duration = right_dur;
-            right.trim_start = el.trim_start + left_dur;
+            right.trim_start = el.trim_start + src_advance;
             // Shift right keyframes backward by split_local_sec
             for kfs in right.animations.channels.values_mut() {
                 kfs.retain_mut(|kf| {
@@ -158,7 +160,7 @@ pub fn split_at_playhead(
 
             // Trim left element
             el.duration = left_dur;
-            el.trim_end = el.trim_end + right_dur;
+            el.trim_end = el.trim_end + src_right;
             for kfs in el.animations.channels.values_mut() {
                 kfs.retain(|kf| kf.local_time_sec <= split_local_sec + 0.001);
             }
@@ -194,7 +196,8 @@ pub fn split_left(
             }
             if playhead > el.start_time + min_dur && playhead < el.end_time() - min_dur {
                 let cut = playhead - el.start_time;
-                el.trim_start = el.trim_start + cut;
+                let src_cut = MediaTime::from_seconds(cut.to_seconds() * el.playback_speed());
+                el.trim_start = el.trim_start + src_cut;
                 el.duration = el.duration - cut;
                 if ripple {
                     ripple_shift = ripple_shift + cut;
@@ -246,8 +249,9 @@ pub fn split_right(
             if playhead > el.start_time + min_dur && playhead < el.end_time() - min_dur {
                 let old_end = el.end_time();
                 let removed = old_end - playhead;
+                let src_removed = MediaTime::from_seconds(removed.to_seconds() * el.playback_speed());
                 el.duration = playhead - el.start_time;
-                el.trim_end = el.trim_end + removed;
+                el.trim_end = el.trim_end + src_removed;
                 let max_local = el.duration.to_seconds();
                 for kfs in el.animations.channels.values_mut() {
                     kfs.retain(|kf| kf.local_time_sec <= max_local + 0.001);
@@ -391,6 +395,7 @@ pub fn toggle_bookmark(scene: &mut Scene, playhead: MediaTime, rate: FrameRate) 
             time: snapped,
             note: String::new(),
             color: [0, 157, 255, 255], // OpenCut #009dff
+            duration: MediaTime::ZERO,
         });
         scene.bookmarks.sort_by_key(|b| b.time);
     }
@@ -637,5 +642,31 @@ mod tests {
         assert_eq!(cues[0].text, "Hello OpenCut");
         assert_eq!(cues[0].start, MediaTime::from_seconds(1.5));
         assert_eq!(cues[1].text, "Line 1\nLine 2");
+    }
+
+    #[test]
+    fn speed_aware_split_advances_source_trim_correctly() {
+        let mut scene = Scene::new("SpeedTest", true);
+        let el = TimelineElement::new_default(
+            "FastVideo",
+            MediaTime::ZERO,
+            MediaTime::from_seconds(5.0),
+            ElementKind::Video {
+                media_id: "vid1".to_string(),
+                source_audio_enabled: true,
+                volume: 1.0,
+                speed: 2.0,
+            },
+        );
+        let id = insert_element_smart(&mut scene, el);
+        let mut sel = HashSet::new();
+        sel.insert(id.clone());
+
+        // Splitting at t=2.0s on a 2.0x clip should advance right clip's source trim_start by 4.0s!
+        let created = split_at_playhead(&mut scene, MediaTime::from_seconds(2.0), &sel, MediaTime::from_seconds(0.1));
+        assert_eq!(created.len(), 1);
+        let (_, right) = scene.find_element(&created[0]).unwrap();
+        assert_eq!(right.trim_start, MediaTime::from_seconds(4.0));
+        assert_eq!(right.duration, MediaTime::from_seconds(3.0));
     }
 }

@@ -156,34 +156,42 @@ fn show_basic_tab(
             });
         });
 
+        let eval_tr = el.evaluated_transform(el.start_time + crate::time::MediaTime::from_seconds(local_t));
+        let eval_op = el.evaluated_opacity(el.start_time + crate::time::MediaTime::from_seconds(local_t));
+
         ui.horizontal(|ui| {
-            changed |= kf_button(ui, el, AnimProperty::PositionX, local_t, el.transform.x, pal);
+            changed |= kf_button(ui, el, AnimProperty::PositionX, local_t, eval_tr.x, pal);
             ui.label("X:");
-            if ui.add(egui::DragValue::new(&mut el.transform.x).speed(2.0).suffix("px")).changed() {
+            let mut x = eval_tr.x;
+            if ui.add(egui::DragValue::new(&mut x).speed(2.0).suffix("px")).changed() {
+                el.set_animated_or_base(AnimProperty::PositionX, local_t, x);
                 changed = true;
             }
-            changed |= kf_button(ui, el, AnimProperty::PositionY, local_t, el.transform.y, pal);
+            changed |= kf_button(ui, el, AnimProperty::PositionY, local_t, eval_tr.y, pal);
             ui.label("Y:");
-            if ui.add(egui::DragValue::new(&mut el.transform.y).speed(2.0).suffix("px")).changed() {
+            let mut y = eval_tr.y;
+            if ui.add(egui::DragValue::new(&mut y).speed(2.0).suffix("px")).changed() {
+                el.set_animated_or_base(AnimProperty::PositionY, local_t, y);
                 changed = true;
             }
         });
 
         ui.horizontal(|ui| {
-            changed |= kf_button(ui, el, AnimProperty::ScaleX, local_t, el.transform.scale_x, pal);
+            changed |= kf_button(ui, el, AnimProperty::ScaleX, local_t, eval_tr.scale_x, pal);
             ui.label("Scale:");
-            let mut pct_x = el.transform.scale_x * 100.0;
+            let mut pct_x = eval_tr.scale_x * 100.0;
             if ui.add(egui::DragValue::new(&mut pct_x).range(5.0..=500.0).speed(1.0).suffix("%")).changed() {
-                el.transform.scale_x = pct_x / 100.0;
+                let sx = pct_x / 100.0;
+                el.set_animated_or_base(AnimProperty::ScaleX, local_t, sx);
                 if el.transform.uniform_scale {
-                    el.transform.scale_y = el.transform.scale_x;
+                    el.set_animated_or_base(AnimProperty::ScaleY, local_t, sx);
                 }
                 changed = true;
             }
             if !el.transform.uniform_scale {
-                let mut pct_y = el.transform.scale_y * 100.0;
+                let mut pct_y = eval_tr.scale_y * 100.0;
                 if ui.add(egui::DragValue::new(&mut pct_y).range(5.0..=500.0).speed(1.0).suffix("%")).changed() {
-                    el.transform.scale_y = pct_y / 100.0;
+                    el.set_animated_or_base(AnimProperty::ScaleY, local_t, pct_y / 100.0);
                     changed = true;
                 }
             }
@@ -191,9 +199,11 @@ fn show_basic_tab(
         });
 
         ui.horizontal(|ui| {
-            changed |= kf_button(ui, el, AnimProperty::Rotation, local_t, el.transform.rotation, pal);
+            changed |= kf_button(ui, el, AnimProperty::Rotation, local_t, eval_tr.rotation, pal);
             ui.label("Rotate:");
-            if ui.add(egui::Slider::new(&mut el.transform.rotation, -360.0..=360.0).suffix("°")).changed() {
+            let mut rot = eval_tr.rotation;
+            if ui.add(egui::Slider::new(&mut rot, -360.0..=360.0).suffix("°")).changed() {
+                el.set_animated_or_base(AnimProperty::Rotation, local_t, rot);
                 changed = true;
             }
         });
@@ -216,11 +226,11 @@ fn show_basic_tab(
         ui.add_space(6.0);
         ui.label(RichText::new("Blending").strong());
         ui.horizontal(|ui| {
-            changed |= kf_button(ui, el, AnimProperty::Opacity, local_t, el.opacity, pal);
+            changed |= kf_button(ui, el, AnimProperty::Opacity, local_t, eval_op, pal);
             ui.label("Opacity:");
-            let mut op = el.opacity * 100.0;
+            let mut op = eval_op * 100.0;
             if ui.add(egui::Slider::new(&mut op, 0.0..=100.0).suffix("%")).changed() {
-                el.opacity = op / 100.0;
+                el.set_animated_or_base(AnimProperty::Opacity, local_t, op / 100.0);
                 changed = true;
             }
         });

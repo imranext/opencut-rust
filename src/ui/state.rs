@@ -3,10 +3,12 @@ use crate::compositor::text::FontBank;
 use crate::export::{ExportFormat, ExportJob, ExportQuality};
 use crate::media::MediaStore;
 use crate::media::audio::{AudioPlaybackEngine, mix_scene_audio};
+use crate::media::video_mf::RgbaFrame;
 use crate::model::*;
 use crate::time::MediaTime;
 use crate::timeline_ops::*;
-use egui::{ColorImage, TextureHandle, TextureOptions};
+use egui::{ColorImage, Pos2, TextureHandle, TextureOptions};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -34,6 +36,32 @@ impl AssetsTab {
         (Self::Captions, "CC", "Captions"),
         (Self::Settings, "Canvas", "Settings"),
     ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaSortKey {
+    Name,
+    Type,
+    Duration,
+    Size,
+}
+
+impl MediaSortKey {
+    pub const ALL: &'static [(Self, &'static str)] = &[
+        (Self::Name, "Name"),
+        (Self::Type, "Type"),
+        (Self::Duration, "Duration"),
+        (Self::Size, "File size"),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Type => "Type",
+            Self::Duration => "Duration",
+            Self::Size => "File size",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,9 +112,37 @@ pub struct TimelineDragState {
     pub initial_start: MediaTime,
     pub initial_duration: MediaTime,
     pub initial_trim_start: MediaTime,
+    pub initial_animations: ElementAnimations,
+    /// Offsets of all other selected elements when group-dragging
+    pub group_initial_starts: Vec<(String, MediaTime)>,
     pub pointer_start_x: f32,
     pub snap_guide: Option<MediaTime>,
     pub pushed_history: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct KeyframeDragState {
+    pub element_id: String,
+    pub prop: AnimProperty,
+    pub kf_index: usize,
+    pub initial_local_sec: f64,
+    pub pointer_start_x: f32,
+    pub pushed_history: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BookmarkDragState {
+    pub bookmark_idx: usize,
+    pub initial_time: MediaTime,
+    pub pointer_start_x: f32,
+    pub pushed_history: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum TimelineContextTarget {
+    Clip { element_id: String },
+    Track { track_idx: usize },
+    Bookmark { bookmark_idx: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +151,7 @@ pub struct PreviewDragState {
     pub mode: PreviewDragMode,
     pub start_x: f32,
     pub start_y: f32,
+    pub center_screen: Pos2,
     pub orig_transform: Transform2D,
     pub pushed_history: bool,
 }
@@ -103,6 +160,7 @@ pub struct PreviewDragState {
 pub enum PreviewDragMode {
     Move,
     ScaleCorner(i8, i8),
+    Rotate,
 }
 
 pub struct OpenCutApp {
@@ -128,6 +186,9 @@ pub struct OpenCutApp {
     pub properties_tab: PropertiesTab,
     pub media_grid_view: bool,
     pub media_search: String,
+    pub media_sort_by: MediaSortKey,
+    pub media_sort_asc: bool,
+    pub highlight_media_id: Option<(String, Instant)>,
     pub transition_duration_sec: f64,
     pub selected_anim_prop: AnimProperty,
 
@@ -136,14 +197,26 @@ pub struct OpenCutApp {
     pub snapping_enabled: bool,
     pub ripple_editing: bool,
     pub timeline_drag: Option<TimelineDragState>,
+    pub keyframe_drag: Option<KeyframeDragState>,
+    pub bookmark_drag: Option<BookmarkDragState>,
+    pub marquee_select: Option<(Pos2, Pos2)>,
     pub scrubbing_playhead: bool,
+    pub expanded_element_ids: HashSet<String>,
+    pub timeline_context: Option<TimelineContextTarget>,
+    pub editing_bookmark_idx: Option<usize>,
 
     // Preview State
     pub preview_zoom: f32, // 0.0 = Fit
     pub preview_quality: PreviewQuality,
     pub preview_texture: Option<TextureHandle>,
     pub preview_dirty: bool,
+    pub last_rendered_frame_idx: Option<i64>,
     pub preview_drag: Option<PreviewDragState>,
+    pub show_bookmark_notes: bool,
+    pub is_fullscreen: bool,
+    pub editing_timecode: bool,
+    pub timecode_just_opened: bool,
+    pub timecode_draft: String,
     pub thumb_textures: HashMap<String, TextureHandle>,
 
     // Dialogs & Export
@@ -161,15 +234,14 @@ pub struct OpenCutApp {
 impl OpenCutApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let mut project = Project::new("Untitled Project");
-        // Seed a helpful sample starter title so the user immediately sees live rendering on launch!
         let mut welcome = TextStyle::default();
-        welcome.content = "OpenCut Classic".to_string();
+        welcome.content = "OpenCut".to_string();
         welcome.font_size = 92.0;
         welcome.bold = true;
         welcome.color = [255, 255, 255, 255];
         welcome.shadow_enabled = true;
         let mut el = TimelineElement::new_default(
-            "Title: OpenCut Classic",
+            "Title: OpenCut",
             MediaTime::ZERO,
             MediaTime::from_seconds(5.0),
             ElementKind::Text(welcome),
@@ -211,18 +283,33 @@ impl OpenCutApp {
             properties_tab: PropertiesTab::Basic,
             media_grid_view: true,
             media_search: String::new(),
+            media_sort_by: MediaSortKey::Name,
+            media_sort_asc: true,
+            highlight_media_id: None,
             transition_duration_sec: 0.6,
             selected_anim_prop: AnimProperty::Opacity,
             pixels_per_second: 80.0,
             snapping_enabled: true,
             ripple_editing: false,
             timeline_drag: None,
+            keyframe_drag: None,
+            bookmark_drag: None,
+            marquee_select: None,
             scrubbing_playhead: false,
+            expanded_element_ids: HashSet::new(),
+            timeline_context: None,
+            editing_bookmark_idx: None,
             preview_zoom: 0.0,
             preview_quality: PreviewQuality::Balanced,
             preview_texture: None,
             preview_dirty: true,
+            last_rendered_frame_idx: None,
             preview_drag: None,
+            show_bookmark_notes: true,
+            is_fullscreen: false,
+            editing_timecode: false,
+            timecode_just_opened: false,
+            timecode_draft: String::new(),
             thumb_textures: HashMap::new(),
             show_export_dialog: false,
             show_shortcuts_dialog: false,
@@ -230,7 +317,7 @@ impl OpenCutApp {
             export_quality: ExportQuality::High,
             export_include_audio: true,
             export_job: None,
-            toast_message: Some(("Welcome to OpenCut Classic (Native Rust Edition)".to_string(), Instant::now())),
+            toast_message: Some(("Welcome to OpenCut".to_string(), Instant::now())),
         }
     }
 
@@ -261,13 +348,16 @@ impl OpenCutApp {
             self.stop_playback();
         } else {
             let total = self.project.active_scene().total_duration();
-            if total > MediaTime::ZERO && self.playhead >= total {
+            if total <= MediaTime::ZERO {
+                self.toast("Add clips to the timeline to play");
+                return;
+            }
+            if self.playhead >= total {
                 self.playhead = MediaTime::ZERO;
             }
             self.is_playing = true;
             self.last_tick = Instant::now();
 
-            // Render mixed audio from playhead to end of scene (capped to 180s per playback start)
             let start_sec = self.playhead.to_seconds();
             let end_sec = (total.to_seconds().max(start_sec + 1.0)).min(start_sec + 180.0);
             let samples = mix_scene_audio(
@@ -312,11 +402,247 @@ impl OpenCutApp {
         }
     }
 
+    pub fn render_full_res_snapshot(&mut self) -> RgbaFrame {
+        let cw = self.project.settings.canvas_size.width.max(2);
+        let ch = self.project.settings.canvas_size.height.max(2);
+        render_scene_frame(
+            self.project.active_scene(),
+            &self.project.settings,
+            &mut self.media,
+            &self.fonts,
+            self.playhead,
+            cw,
+            ch,
+        )
+    }
+
+    pub fn save_snapshot_dialog(&mut self) {
+        let frame = self.render_full_res_snapshot();
+        let default_name = format!(
+            "{}_snapshot.png",
+            self.project.metadata.name.replace(' ', "_")
+        );
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("PNG Image", &["png"])
+            .save_file()
+        {
+            if let Some(img) = image::RgbaImage::from_raw(frame.width, frame.height, frame.data) {
+                match img.save(&path) {
+                    Ok(()) => self.toast(format!("Saved snapshot to {}", path.display())),
+                    Err(e) => self.toast(format!("Failed to save snapshot: {e}")),
+                }
+            }
+        }
+    }
+
+    pub fn copy_snapshot_to_clipboard(&mut self) {
+        let frame = self.render_full_res_snapshot();
+        match arboard::Clipboard::new() {
+            Ok(mut cb) => {
+                let img_data = arboard::ImageData {
+                    width: frame.width as usize,
+                    height: frame.height as usize,
+                    bytes: Cow::Owned(frame.data),
+                };
+                match cb.set_image(img_data) {
+                    Ok(()) => self.toast("Copied snapshot to clipboard"),
+                    Err(e) => self.toast(format!("Failed to copy snapshot: {e}")),
+                }
+            }
+            Err(e) => self.toast(format!("Clipboard unavailable: {e}")),
+        }
+    }
+
+    pub fn reveal_media(&mut self, media_id: &str) {
+        self.assets_tab = AssetsTab::Media;
+        self.media_search.clear();
+        self.highlight_media_id = Some((media_id.to_string(), Instant::now()));
+        self.toast("Revealed media in Assets panel");
+    }
+
+    pub fn replace_element_media(&mut self, element_id: &str) {
+        let Some((_, el_kind)) = self
+            .project
+            .active_scene()
+            .find_element(element_id)
+            .map(|(t, e)| (t.track_type, e.kind.clone()))
+        else {
+            return;
+        };
+
+        let (filter_name, exts): (&str, &[&str]) = match el_kind {
+            ElementKind::Video { .. } => ("Video", &["mp4", "mov", "wmv", "avi", "m4v", "mkv", "webm"]),
+            ElementKind::Image { .. } => ("Image", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]),
+            ElementKind::Audio { .. } => ("Audio", &["mp3", "wav", "ogg", "flac", "m4a", "aac"]),
+            _ => return,
+        };
+
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_name, exts)
+            .pick_file()
+        else {
+            return;
+        };
+
+        match self.media.import_file(&path) {
+            Ok(asset) => {
+                let new_media_id = asset.id.clone();
+                let new_name = asset.name.clone();
+                let new_dur = asset.duration;
+                let has_audio = asset.has_audio;
+                self.project.media_assets.push(asset);
+                self.push_undo();
+
+                if let Some(el) = self.project.active_scene_mut().find_element_mut(element_id) {
+                    el.name = new_name.clone();
+                    el.source_duration = Some(new_dur);
+                    el.trim_start = MediaTime::ZERO;
+                    match &mut el.kind {
+                        ElementKind::Video { media_id, source_audio_enabled, .. } => {
+                            *media_id = new_media_id;
+                            *source_audio_enabled = has_audio;
+                        }
+                        ElementKind::Image { media_id } => {
+                            *media_id = new_media_id;
+                        }
+                        ElementKind::Audio { media_id, .. } => {
+                            *media_id = new_media_id;
+                        }
+                        _ => {}
+                    }
+                }
+                self.preview_dirty = true;
+                self.toast(format!("Replaced media with '{new_name}'"));
+            }
+            Err(e) => self.toast(format!("Replace media failed: {e}")),
+        }
+    }
+
+    pub fn export_single_media_asset(&mut self, asset_id: &str) {
+        let Some(asset) = self.project.media_assets.iter().find(|a| a.id == asset_id).cloned() else {
+            return;
+        };
+        if !asset.path.is_empty() && std::path::Path::new(&asset.path).exists() {
+            if let Some(dst) = rfd::FileDialog::new()
+                .set_file_name(&asset.name)
+                .save_file()
+            {
+                match std::fs::copy(&asset.path, &dst) {
+                    Ok(_) => self.toast(format!("Exported clip to {}", dst.display())),
+                    Err(e) => self.toast(format!("Export clip failed: {e}")),
+                }
+            }
+            return;
+        }
+        // In-memory freeze frame image or built-in SFX
+        if let Some(frame) = self.media.images.get(asset_id).cloned() {
+            if let Some(dst) = rfd::FileDialog::new()
+                .set_file_name(format!("{}.png", asset.name.replace(' ', "_")))
+                .add_filter("PNG Image", &["png"])
+                .save_file()
+            {
+                if let Some(img) = image::RgbaImage::from_raw(frame.width, frame.height, frame.data.clone()) {
+                    let _ = img.save(&dst);
+                    self.toast(format!("Exported image to {}", dst.display()));
+                }
+            }
+        } else if let Some(ad) = self.media.audio.get(asset_id).cloned() {
+            if let Some(dst) = rfd::FileDialog::new()
+                .set_file_name(format!("{}.wav", asset.name.replace(' ', "_")))
+                .add_filter("WAV Audio", &["wav"])
+                .save_file()
+            {
+                let spec = hound::WavSpec {
+                    channels: 2,
+                    sample_rate: ad.sample_rate,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                };
+                if let Ok(mut w) = hound::WavWriter::create(&dst, spec) {
+                    for &s in ad.samples.iter() {
+                        let _ = w.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    }
+                    let _ = w.finalize();
+                    self.toast(format!("Exported audio to {}", dst.display()));
+                }
+            }
+        }
+    }
+
+    pub fn toggle_selected_hidden(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let ids = self.selected_ids.clone();
+        // Match OpenCut: if any selected hideable element is visible, hide all; else show all
+        let any_visible = self
+            .project
+            .active_scene()
+            .tracks
+            .iter()
+            .flat_map(|t| t.elements.iter())
+            .any(|e| ids.contains(&e.id) && e.can_be_hidden() && !e.hidden);
+        for tr in &mut self.project.active_scene_mut().tracks {
+            for el in &mut tr.elements {
+                if ids.contains(&el.id) && el.can_be_hidden() {
+                    el.hidden = any_visible;
+                }
+            }
+        }
+        self.preview_dirty = true;
+    }
+
+    pub fn toggle_selected_muted(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let ids = self.selected_ids.clone();
+        for tr in &mut self.project.active_scene_mut().tracks {
+            for el in &mut tr.elements {
+                if ids.contains(&el.id) && el.has_audio_capability() {
+                    el.toggle_muted();
+                }
+            }
+        }
+        if self.is_playing {
+            self.stop_playback();
+            self.toggle_play();
+        }
+    }
+
+    pub fn remove_media_asset(&mut self, asset_id: &str) {
+        self.push_undo();
+        self.project.media_assets.retain(|a| a.id != asset_id);
+        self.media.remove_asset(asset_id);
+        self.thumb_textures.remove(asset_id);
+        // Clean up any timeline elements referencing the removed asset across scenes
+        let mut removed_el_ids = Vec::new();
+        for scene in &mut self.project.scenes {
+            for tr in &mut scene.tracks {
+                tr.elements.retain(|el| {
+                    if el.media_id() == Some(asset_id) {
+                        removed_el_ids.push(el.id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        for id in removed_el_ids {
+            self.selected_ids.remove(&id);
+            self.expanded_element_ids.remove(&id);
+        }
+        self.preview_dirty = true;
+    }
+
     pub fn import_files(&mut self, paths: Vec<PathBuf>) {
         let mut count = 0usize;
         let mut last_err = None;
         for path in paths {
-            // Check if subtitle file
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 if ext.eq_ignore_ascii_case("srt") {
                     if let Ok(text) = std::fs::read_to_string(&path) {
@@ -388,17 +714,7 @@ impl OpenCutApp {
     }
 
     pub fn create_freeze_frame(&mut self) {
-        let cw = self.project.settings.canvas_size.width;
-        let ch = self.project.settings.canvas_size.height;
-        let frame = render_scene_frame(
-            self.project.active_scene(),
-            &self.project.settings,
-            &mut self.media,
-            &self.fonts,
-            self.playhead,
-            cw,
-            ch,
-        );
+        let frame = self.render_full_res_snapshot();
         let label = format!("Freeze @ {:.2}s", self.playhead.to_seconds());
         let asset = self.media.register_freeze_frame(label.clone(), frame);
         let asset_id = asset.id.clone();
@@ -496,6 +812,7 @@ impl OpenCutApp {
                 self.project = proj;
                 self.project_path = Some(path.clone());
                 self.selected_ids.clear();
+                self.expanded_element_ids.clear();
                 self.history.clear();
                 self.playhead = MediaTime::ZERO;
                 self.preview_dirty = true;
@@ -512,6 +829,7 @@ impl OpenCutApp {
         self.media = MediaStore::new();
         self.thumb_textures.clear();
         self.selected_ids.clear();
+        self.expanded_element_ids.clear();
         self.history.clear();
         self.playhead = MediaTime::ZERO;
         self.preview_dirty = true;
@@ -554,6 +872,7 @@ impl OpenCutApp {
             }
         }
         self.preview_dirty = false;
+        self.last_rendered_frame_idx = Some(self.playhead.to_frame_floor(self.project.settings.fps));
     }
 
     pub fn get_thumb_texture(&mut self, ctx: &egui::Context, media_id: &str) -> Option<TextureHandle> {
@@ -571,7 +890,6 @@ impl OpenCutApp {
     }
 
     pub fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
-        // Don't hijack typing inside text fields
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -621,6 +939,14 @@ impl OpenCutApp {
                 .collect();
             return;
         }
+        if ctrl && input.key_pressed(egui::Key::M) {
+            self.toggle_selected_muted();
+            return;
+        }
+        if shift && input.key_pressed(egui::Key::H) {
+            self.toggle_selected_hidden();
+            return;
+        }
 
         if input.key_pressed(egui::Key::Space) || input.key_pressed(egui::Key::K) {
             self.toggle_play();
@@ -640,7 +966,7 @@ impl OpenCutApp {
             } else {
                 self.step_frames(-1);
             }
-        } else if input.key_pressed(egui::Key::Home) {
+        } else if input.key_pressed(egui::Key::Home) || input.key_pressed(egui::Key::Enter) {
             self.seek_to(MediaTime::ZERO);
         } else if input.key_pressed(egui::Key::End) {
             let end = self.project.active_scene().total_duration();
@@ -706,9 +1032,17 @@ impl OpenCutApp {
             toggle_bookmark(self.project.active_scene_mut(), self.playhead, fps);
             self.toast("Toggled bookmark");
         } else if input.key_pressed(egui::Key::Escape) {
+            if self.is_fullscreen {
+                self.is_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
             self.selected_ids.clear();
             self.timeline_drag = None;
+            self.keyframe_drag = None;
+            self.bookmark_drag = None;
+            self.marquee_select = None;
             self.preview_drag = None;
+            self.editing_bookmark_idx = None;
         }
     }
 }

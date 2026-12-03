@@ -27,7 +27,7 @@ fn create_app_icon() -> IconData {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("OpenCut Classic — Native Rust Video Editor")
+            .with_title("OpenCut")
             .with_inner_size([1440.0, 880.0])
             .with_min_inner_size([1000.0, 640.0])
             .with_drag_and_drop(true)
@@ -36,7 +36,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "OpenCut Classic",
+        "OpenCut",
         options,
         Box::new(|cc| Ok(Box::new(OpenCutApp::new(cc)))),
     )
