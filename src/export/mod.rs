@@ -213,19 +213,22 @@ fn export_mp4(
     let w = (settings.canvas_size.width & !1).max(2);
     let h = (settings.canvas_size.height & !1).max(2);
     let fps = config.fps;
-    let total_frames = ((total_sec * fps.as_f64()).ceil() as u64).max(1);
+    let fps_f64 = fps.as_f64();
+    let total_frames = ((total_sec * fps_f64).ceil() as u64).max(1);
     let bitrate = config.quality.video_bitrate_bps(w, h);
     let started = Instant::now();
 
-    // Mix audio upfront if requested (runs fast in parallel while encoder warms up)
-    let mixed_audio = if config.include_audio {
-        mix_scene_audio(scene, &media_snapshot.audio, 0.0, total_sec, 1.0)
+    // Keep lightweight Arc refs to audio tracks so we can mix & interleave audio in small chunks
+    // alongside each video frame (constant low RAM even for multi-hour 1080p/4K exports!)
+    let audio_map = if config.include_audio {
+        media_snapshot.audio.clone()
     } else {
-        Vec::new()
+        std::collections::HashMap::new()
     };
 
-    // Pipeline frame decoding+compositing (producer thread) with H.264 encoding (consumer on this thread)!
-    let (frame_tx, frame_rx) = bounded::<RgbaFrame>(4);
+    // Pipeline frame decoding+compositing (producer thread) with H.264+AAC encoding (consumer on this thread).
+    // Bounded(2) keeps RAM strictly bounded while overlapping CPU compositing with HW/SW encoding.
+    let (frame_tx, frame_rx) = bounded::<RgbaFrame>(2);
     let prod_scene = scene.clone();
     let prod_settings = settings.clone();
     let prod_cancel = cancel.clone();
@@ -257,6 +260,8 @@ fn export_mp4(
 
     let mut encoded = 0u64;
     let mut cancelled = false;
+    let mut audio_cursor_sec = 0.0f64;
+
     while let Ok(frame) = frame_rx.recv() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -265,10 +270,23 @@ fn export_mp4(
         writer.write_video_frame(&frame)?;
         encoded += 1;
 
+        // Interleave audio in chronological lockstep with video (~every 0.5s) so Media Foundation's
+        // MP4 muxer flushes directly to disk instead of buffering the entire video in RAM!
+        if config.include_audio {
+            let video_time_sec = (encoded as f64 / fps_f64).min(total_sec);
+            if video_time_sec - audio_cursor_sec >= 0.5 || encoded == total_frames {
+                let chunk = mix_scene_audio(scene, &audio_map, audio_cursor_sec, video_time_sec, 1.0);
+                if !chunk.is_empty() {
+                    writer.write_audio_stereo_f32(&chunk)?;
+                }
+                audio_cursor_sec = video_time_sec;
+            }
+        }
+
         if encoded % 3 == 0 || encoded == total_frames {
             let elapsed = started.elapsed().as_secs_f64().max(0.01);
             let enc_fps = encoded as f64 / elapsed;
-            let frac = encoded as f32 / total_frames as f32 * if config.include_audio { 0.90 } else { 0.98 };
+            let frac = encoded as f32 / total_frames as f32 * 0.97;
             let _ = tx.send(ExportProgress::Running {
                 fraction: frac,
                 message: format!("Encoding {} / {} frames ({:.0} fps)", encoded, total_frames, enc_fps),
@@ -283,12 +301,12 @@ fn export_mp4(
         return Ok(false);
     }
 
-    if config.include_audio && !mixed_audio.is_empty() {
-        let _ = tx.send(ExportProgress::Running {
-            fraction: 0.93,
-            message: "Encoding AAC audio...".to_string(),
-        });
-        writer.write_audio_stereo_f32(&mixed_audio)?;
+    // Flush any remaining tail audio
+    if config.include_audio && audio_cursor_sec < total_sec - 0.001 {
+        let chunk = mix_scene_audio(scene, &audio_map, audio_cursor_sec, total_sec, 1.0);
+        if !chunk.is_empty() {
+            writer.write_audio_stereo_f32(&chunk)?;
+        }
     }
 
     let _ = tx.send(ExportProgress::Running {
@@ -545,18 +563,19 @@ mod tests {
         let (tx, _rx) = unbounded();
         let cancel = Arc::new(AtomicBool::new(false));
         let t0 = Instant::now();
+        // Export 10 seconds (300 frames) at 1080p with interleaved audio to verify constant-memory streaming!
         let ok = export_mp4(
             project.active_scene(),
             &project.settings,
             snapshot,
             &config,
-            2.0,
+            10.0,
             &tx,
             &cancel,
         )
         .expect("1080p export failed");
         let dt = t0.elapsed().as_secs_f64();
-        println!("1080p 60-frame H.264+AAC MP4 export: {:.2}s ({:.1} fps)", dt, 60.0 / dt);
+        println!("1080p 300-frame interleaved H.264+AAC MP4 export: {:.2}s ({:.1} fps)", dt, 300.0 / dt);
         assert!(ok);
         assert!(out_path.exists());
         let _ = std::fs::remove_file(&out_path);

@@ -582,6 +582,7 @@ mod imp {
         fps_num: u32,
         fps_den: u32,
         frame_index: u64,
+        audio_frames_written: u64,
     }
 
     impl NativeMp4Writer {
@@ -600,10 +601,9 @@ mod imp {
 
             unsafe {
                 let mut attrs: Option<IMFAttributes> = None;
-                MFCreateAttributes(&mut attrs, 3).map_err(|e| format!("MFCreateAttributes: {e}"))?;
+                MFCreateAttributes(&mut attrs, 2).map_err(|e| format!("MFCreateAttributes: {e}"))?;
                 let attrs = attrs.ok_or("MFCreateAttributes returned None")?;
                 let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-                let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
 
                 let url = HSTRING::from(output_path.as_os_str());
                 let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)
@@ -732,6 +732,7 @@ mod imp {
                     fps_num,
                     fps_den,
                     frame_index: 0,
+                    audio_frames_written: 0,
                 })
             }
         }
@@ -789,6 +790,9 @@ mod imp {
                 return Ok(());
             };
             let total_frames = stereo_samples.len() / 2;
+            if total_frames == 0 {
+                return Ok(());
+            }
             let chunk_frames = 1024usize;
             let mut offset_frames = 0usize;
 
@@ -812,7 +816,7 @@ mod imp {
 
                     let sample = MFCreateSample().map_err(|e| e.to_string())?;
                     sample.AddBuffer(&buf).map_err(|e| e.to_string())?;
-                    let time_hns = (offset_frames as i64 * 10_000_000) / TARGET_SAMPLE_RATE as i64;
+                    let time_hns = ((self.audio_frames_written as i64) * 10_000_000) / TARGET_SAMPLE_RATE as i64;
                     let dur_hns = (count as i64 * 10_000_000) / TARGET_SAMPLE_RATE as i64;
                     sample.SetSampleTime(time_hns).map_err(|e| e.to_string())?;
                     sample.SetSampleDuration(dur_hns).map_err(|e| e.to_string())?;
@@ -821,6 +825,7 @@ mod imp {
                         .WriteSample(audio_stream, &sample)
                         .map_err(|e| format!("WriteSample audio failed: {e}"))?;
 
+                    self.audio_frames_written += count as u64;
                     offset_frames += count;
                 }
             }

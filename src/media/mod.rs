@@ -19,6 +19,7 @@ pub struct MediaStore {
     /// Small frame cache: (media_id, quantized_frame_idx) -> RgbaFrame
     frame_cache: HashMap<(String, i64), Arc<RgbaFrame>>,
     frame_cache_order: Vec<(String, i64)>,
+    frame_cache_limit: usize,
     /// Rasterized text / graphic / sticker cache keyed by content+scale hash
     layer_cache: HashMap<u64, Arc<RgbaFrame>>,
     layer_cache_order: Vec<u64>,
@@ -40,6 +41,7 @@ impl MediaStore {
             video_decoders: HashMap::new(),
             frame_cache: HashMap::new(),
             frame_cache_order: Vec::new(),
+            frame_cache_limit: 24,
             layer_cache: HashMap::new(),
             layer_cache_order: Vec::new(),
         }
@@ -282,11 +284,13 @@ impl MediaStore {
             let mut guard = decoder_arc.lock().ok()?;
             guard.decode_frame_at(time_sec).ok()?
         };
-        self.frame_cache.insert(cache_key.clone(), arc_frame.clone());
-        self.frame_cache_order.push(cache_key);
-        if self.frame_cache_order.len() > 48 {
-            let old = self.frame_cache_order.remove(0);
-            self.frame_cache.remove(&old);
+        if self.frame_cache_limit > 0 {
+            self.frame_cache.insert(cache_key.clone(), arc_frame.clone());
+            self.frame_cache_order.push(cache_key);
+            while self.frame_cache_order.len() > self.frame_cache_limit {
+                let old = self.frame_cache_order.remove(0);
+                self.frame_cache.remove(&old);
+            }
         }
         Some(arc_frame)
     }
@@ -321,6 +325,8 @@ pub struct ExportMediaSnapshot {
 impl ExportMediaSnapshot {
     pub fn into_local_store(self) -> MediaStore {
         let mut store = MediaStore::new();
+        // Sequential export never revisits old frames — keep only 2 frames cached to avoid wasting ~400 MB RAM!
+        store.frame_cache_limit = 2;
         store.images = self.images;
         store.audio = self.audio;
         for (id, path) in self.video_paths {
